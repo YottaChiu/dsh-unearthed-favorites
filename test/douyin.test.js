@@ -25,7 +25,7 @@ test('the workspace lists, searches and reads completed Douyin notes from Feishu
   await writeFile(join(legacyDir, 'store.json'), legacyStore)
   const noteUrl = 'https://my.feishu.cn/docx/DouyinNote'
   const minuteUrl = 'https://my.feishu.cn/minutes/DouyinMinute'
-  const markdown = '# 第一个视频 · 视频笔记\n\n**一句话总结**\n已整理内容\n\n## 原文摘录\n正文'
+  const markdown = '# 第一个视频 · 视频笔记\n\n生成模型 previous-provider / previous-model · 推理档位 high\n\n**一句话总结**\n已整理内容\n\n## 原文摘录\n正文'
   await writeFile(join(dir, 'douyin.json'), JSON.stringify({
     items: {
       [first.id]: { ...first, status: 'ready', addedAt: 1790000000000, noteUrl, minuteUrl },
@@ -77,6 +77,15 @@ fi
   let route
   const context = {
     get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'default-provider', model: 'flash', reasoningEffort: 'max' }) }
+      if (name === 'llm') return {
+        listProviders: () => [{ id: 'default-provider', name: '默认服务' }, { id: 'custom-provider', name: '指定服务' }],
+        listModels: async () => [{ id: 'pro', name: 'Pro' }],
+        resolveModelInfo: async (provider, model) => ({ id: model, name: model, reasoning: {
+          defaultEffort: provider === 'default-provider' ? 'low' : 'medium',
+          efforts: [{ id: 'low', name: '低' }, { id: 'medium', name: '中' }, { id: 'high', name: '高' }],
+        } }),
+      }
       if (name === 'webServer') return { register(value) { route = value } }
       if (name === 'connection') return { requestRejection() {} }
     },
@@ -107,12 +116,29 @@ fi
   assert.equal(detail.item.docUrl, noteUrl)
   assert.equal(detail.item.url, minuteUrl)
   assert.equal(detail.item.sourceUrl, first.url)
+  assert.deepEqual(detail.modelInfo, { provider: 'previous-provider', model: 'previous-model', reasoningEffort: 'high' })
   assert.match(detail.markdown, /一句话总结[\s\S]*原文摘录/)
   assert.equal((await request('/search', { q: first.title })).hits[0]?.token, item.token)
   assert.equal((await request('/sync/settings', { pollIntervalSec: 45 })).pollIntervalSec, 45)
   assert.equal((await request('/sync/settings')).pollIntervalSec, 45)
   assert.equal((await request('/sync/settings', { pollIntervalSec: 0 })).ok, false)
   assert.equal(JSON.parse(await readFile(join(dir, 'store.json'), 'utf8')).pollIntervalSec, 45)
+  const modelSettings = await request('/model/settings')
+  assert.equal(modelSettings.effective.model, 'flash')
+  assert.equal(modelSettings.effective.reasoningEffort, 'low')
+  assert.deepEqual((await request('/model/settings?provider=custom-provider')).models, [{ id: 'pro', name: 'Pro' }])
+  const rejected = await request('/model/settings', { provider: 'custom-provider', model: 'pro', reasoningEffort: 'max' })
+  assert.equal(rejected.ok, false)
+  const saved = await request('/model/settings', { provider: 'custom-provider', model: 'pro', reasoningEffort: 'high' })
+  assert.equal(saved.effective.model, 'pro')
+  assert.equal(saved.effective.reasoningEffort, 'high')
+  assert.equal(JSON.parse(await readFile(join(dir, 'store.json'), 'utf8')).noteModel.reasoningEffort, 'high')
+  const followed = await request('/model/settings', { provider: '', model: '', reasoningEffort: 'medium' })
+  assert.equal(followed.effective.model, 'flash')
+  assert.equal(followed.effective.reasoningEffort, 'medium')
+  const reset = await request('/model/settings', {})
+  assert.equal(reset.effective.reasoningEffort, 'low')
+  assert.equal((await request('/item?token=' + encodeURIComponent(item.token))).modelInfo.model, 'previous-model')
   const { setTimeout: pause } = await import('node:timers/promises')
   let remote = ''
   for (let attempt = 0; attempt < 70 && !remote; attempt++) {
@@ -162,6 +188,111 @@ function fixture(overrides = {}) {
   }
   return { queue: createDouyinQueue(services), services, sent, advance: (ms) => { now += ms } }
 }
+
+test('recovers the document pair after Feishu created the transcript with an unknown result', async () => {
+  const writes = []
+  const f = fixture({
+    summarize: async () => ({ summary: '总结' }),
+    publishTranscript: async () => {
+      writes.push('transcript')
+      throw new Error('timeout')
+    },
+    verifyExisting: async (record) => {
+      assert.equal(record.pendingWrite, 'publishing_transcript')
+      return { transcriptDocToken: 'Transcript', transcriptDocUrl: 'https://example.com/docx/Transcript' }
+    },
+    publish: async (record) => {
+      assert.equal(record.transcriptDocToken, 'Transcript')
+      writes.push('note')
+      return { token: 'Note', url: 'https://example.com/docx/Note' }
+    },
+    linkTranscript: async () => { writes.push('backlink') },
+  })
+  await f.queue.process(first.url)
+  await f.queue.idle()
+  const restarted = createDouyinQueue(f.services)
+  assert.equal(restarted.item(first.id).pendingWrite, 'publishing_transcript')
+  await restarted.reconcile(first.id, { existing: 'https://example.com/docx/Transcript' })
+  await restarted.idle()
+  assert.deepEqual(writes, ['transcript', 'note', 'backlink'])
+  assert.equal(restarted.item(first.id).status, 'ready')
+  assert.equal(restarted.item(first.id).transcriptUrl, 'https://example.com/docx/Transcript')
+})
+
+test('retries a failed transcript backlink without recreating either document', async () => {
+  const writes = []
+  const f = fixture({
+    summarize: async () => ({ summary: '总结' }),
+    publishTranscript: async () => {
+      writes.push('transcript')
+      return { token: 'Transcript', url: 'https://example.com/docx/Transcript' }
+    },
+    publish: async () => {
+      writes.push('note')
+      return { token: 'Note', url: 'https://example.com/docx/Note' }
+    },
+    linkTranscript: async () => {
+      writes.push('backlink')
+      if (writes.length === 3) throw new Error('网络中断')
+    },
+  })
+  await f.queue.process(first.url)
+  await f.queue.idle()
+  assert.equal(f.queue.item(first.id).status, 'failed')
+  assert.equal(f.queue.item(first.id).noteUrl, undefined)
+  const restarted = createDouyinQueue(f.services)
+  await restarted.process(first.url)
+  await restarted.idle()
+  assert.deepEqual(writes, ['transcript', 'note', 'backlink', 'backlink'])
+  assert.equal(restarted.item(first.id).status, 'ready')
+  assert.equal(restarted.item(first.id).noteUrl, 'https://example.com/docx/Note')
+})
+
+test('renders ordered chapter anchors and only complete, verbatim quotes across transcript paragraphs', async () => {
+  const { buildVideoNote, buildVideoTranscript, summarizeVideoNote, transcriptAnchors, videoNotePreview } = await import('../douyin-note.js')
+  const record = {
+    ...first,
+    contentKind: '飞书逐字稿',
+    minuteUrl: 'https://my.feishu.cn/minutes/Minute',
+    transcriptDocUrl: 'https://my.feishu.cn/docx/Transcript',
+    text: '2026-11-04 21:47:50 CST|3min 35s\nKeywords:\n成本、收益\n小林 00:00:00.000\n先统一标准。成本是 2.5 万。视频到 00:03:15 以后保存。\n\n小林 00:02:03.000\n算副业收益要扣除成本，\n\n小林 00:02:04.000\n还要计入所有耗时。',
+  }
+  const draft = await summarizeVideoNote(record, async ({ user }) => {
+    assert.match(user, /"id":2,"time":"00:02:03"/)
+    return JSON.stringify({
+      summary: '用同一套标准比较。',
+      layout: 'comparison',
+      highlights: [{ title: '统一标准', detail: '先统一标准。' }, { title: '副业收益', detail: '考虑成本和耗时。' }],
+      chapters: [{ start: 2, title: '副业收益', summary: '把成本和时间都算进去。' }, { start: 1, title: '统一标准' }],
+      takeaways: ['计算副业收益时计入成本。'],
+      quotes: [
+        { start: 2, end: 3, text: '算副业收益要扣除成本，还要计入所有耗时。', interpretation: '看实际收益。' },
+        { start: 2, end: 3, text: '副业的时间必须算进去。' },
+        { start: 2, end: 3, text: '还要计入所有耗时。' },
+        { start: 1, end: 1, text: '5 万。' },
+      ],
+    })
+  })
+  const transcript = buildVideoTranscript(record, draft)
+  assert.doesNotMatch(transcript, /Keywords/)
+  assert.match(transcript, /视频到 00:03:15 以后保存。/)
+  assert.match(transcript, /<h2>第 2 段 · 00:02:03 · 小林<\/h2>[\s\S]*算副业收益要扣除成本，/)
+  const anchors = transcriptAnchors('<outline><h2 id="Block1">第 1 段 · 00:00:00</h2><h2 id="Block2">第 2 段 · 00:02:03</h2><h2 id="Block3">第 3 段 · 00:02:04</h2></outline>')
+  const note = buildVideoNote(record, { ...draft, modelInfo: { provider: 'custom', model: 'pro', reasoningEffort: 'high' } }, anchors)
+  assert.match(note, /生成模型 custom \/ pro · 推理档位 high/)
+  assert.match(note, /<whiteboard type="mermaid">/)
+  assert.match(note, /#Block1[^]*#Block2/)
+  assert.match(note, /\?t=123000/)
+  assert.match(note, /算副业收益要扣除成本，还要计入所有耗时。/)
+  assert.doesNotMatch(note, /副业的时间必须算进去。/)
+  assert.equal(draft.quotes.length, 1)
+  const preview = videoNotePreview([
+    '<title>《矩阵思维》</title>', '# 总结', '<callout emoji="💡">', '核心观点', '</callout>',
+    '```mermaid', 'flowchart TB', '```', '| 场景 | 判断依据 |', '|-|-|', '| 学习 | 按目标排序 |',
+  ].join('\n'), record.transcriptDocUrl)
+  assert.match(preview, /核心观点[\s\S]*在飞书查看画板[\s\S]*\*\*学习\*\* · 按目标排序/)
+  assert.doesNotMatch(preview, /<title>|<callout|flowchart|\|-\|-\|/)
+})
 
 test('custom Douyin schedules persist and polling checks only once after downtime', async () => {
   let calls = 0

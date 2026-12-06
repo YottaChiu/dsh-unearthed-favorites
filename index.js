@@ -15,6 +15,7 @@ import { homedir } from 'node:os'
 import { dirname, join, relative as relativePath, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createDouyinHost, mountDouyinTools } from './douyin-host.js'
+import { generationLabel, readGenerationLabel, videoNotePreview } from './douyin-note.js'
 import { createEdgeBridge } from './edge-bridge.js'
 import { createEdgeBrowser } from './edge-browser.js'
 import { createDouyinNotifications, findFeishuRecipient } from './douyin-notifications.js'
@@ -441,6 +442,7 @@ export function apply(ctx, config = {}) {
         sourceUrl: item.url,
         feishu: { title: item.title, url: item.minuteUrl, createTime: item.addedAt },
         delivery: { docUrl: item.noteUrl },
+        generated: item.modelInfo ? { modelInfo: item.modelInfo } : undefined,
         processing: { stage: 'ready' },
       }))
     } catch (error) {
@@ -1280,17 +1282,44 @@ export function apply(ctx, config = {}) {
     return effort || undefined
   }
 
+  async function noteModel(selection = store.noteModel) {
+    const route = selection?.provider ? selection : currentModel()
+    const explicitEffort = selection ? selection.reasoningEffort : requestedEffort()
+    const llm = ctx.get('llm')
+    let info
+    if (route.provider && route.model && llm?.resolveModelInfo) {
+      try {
+        info = await llm.resolveModelInfo(route.provider, route.model, AbortSignal.timeout(15_000))
+      } catch (error) {
+        if (selection?.provider || explicitEffort) throw error
+      }
+    }
+    const efforts = (info?.reasoning?.efforts ?? []).map(({ id, name }) => ({ id, name }))
+    if (selection && explicitEffort && !efforts.some(({ id }) => id === explicitEffort)) {
+      throw httpError(400, '所选模型不支持这个推理档位')
+    }
+    const reasoningEffort = explicitEffort || info?.reasoning?.defaultEffort || ''
+    return {
+      effective: {
+        provider: route.provider || '',
+        model: route.model || '',
+        reasoningEffort,
+      },
+      efforts,
+    }
+  }
+
   /**
    * 一次模型调用。指令走 system（GenerateOptions 支持），逐字稿只作为 user 数据。
    * llm.stream 不会抛错，而是用 finish{kind:'error'|'aborted'} 结束流，必须自己检查；
    * 这里再套一层总超时，避免 provider 卡住时记录永远停在 summarizing。
    */
-  async function callModel({ system, user, maxTokens, timeout, purpose }) {
+  async function callModel({ system, user, maxTokens, timeout, purpose, generation }) {
     const llm = ctx.get('llm')
     if (!llm) throw new Error('当前环境没有 llm 服务')
-    const { provider, model } = currentModel()
+    const { provider, model } = generation?.effective ?? currentModel()
     if (!provider || !model) throw new Error('没有可用的默认模型，请先在设置里选择模型')
-    const reasoningEffort = requestedEffort()
+    const reasoningEffort = generation ? generation.effective.reasoningEffort : requestedEffort()
 
     const timeoutMs = Math.max(5000, Number(timeout) || Number(settings.llmTimeoutMs) || 180000)
     const controller = new AbortController()
@@ -1346,7 +1375,7 @@ export function apply(ctx, config = {}) {
     '"topics":["2-4 个主题词"]}',
   ].join('\n')
 
-  async function summarize(transcriptText) {
+  async function summarize(transcriptText, generation) {
     const system = [
       '你是会议纪要助理。用户会给你一段飞书妙记的逐字稿（含说话人与时间戳）。',
       '请基于逐字稿独立分析，不要臆造逐字稿里没有的事实。',
@@ -1354,6 +1383,7 @@ export function apply(ctx, config = {}) {
       SUMMARY_CONTRACT,
     ].join('\n')
     const text = await callModel({
+      generation,
       system,
       user: transcriptText,
       maxTokens: Math.max(1000, Number(settings.maxTokens) || 8000),
@@ -1429,7 +1459,7 @@ export function apply(ctx, config = {}) {
    * 长逐字稿分段总结（map-reduce）。目标不是「更聪明」，而是「不丢内容」：
    * 每块单独总结，最后按时间段顺序拼成正文，长度不受单次 maxTokens 约束。
    */
-  async function summarizeChunked(transcriptText) {
+  async function summarizeChunked(transcriptText, generation) {
     const chunks = chunkTranscript(transcriptText)
     const chunkMaxTokens = Math.max(1000, Math.min(Number(settings.maxTokens) || 8000, 4000))
 
@@ -1451,6 +1481,7 @@ export function apply(ctx, config = {}) {
       const range = chunkTimeRange(chunks[i])
       try {
         const text = await callModel({
+          generation,
           system,
           user: `第 ${i + 1}/${chunks.length} 段${range ? `（${range}）` : ''}\n\n${chunks[i]}`,
           maxTokens: chunkMaxTokens,
@@ -1512,6 +1543,7 @@ export function apply(ctx, config = {}) {
         '"todos":[{"who":"","what":"","due":""}],"topics":["2-4 个主题词"]}',
       ].join('\n')
       const text = await callModel({
+        generation,
         system: systemReduce,
         user: JSON.stringify(digest, null, 2),
         maxTokens: Math.max(1000, Number(settings.maxTokens) || 8000),
@@ -1560,28 +1592,28 @@ export function apply(ctx, config = {}) {
   }
 
   /** 短录音走单次调用（省时省钱），长录音走分段 map-reduce（不丢内容）。 */
-  async function summarizeTranscript(transcriptText) {
+  async function summarizeTranscript(transcriptText, generation) {
     const threshold = Math.max(4000, Number(settings.chunkThresholdChars) || 20000)
     if (String(transcriptText ?? '').length <= threshold) {
-      return { ...(await summarize(transcriptText)), chunked: false }
+      return { ...(await summarize(transcriptText, generation)), chunked: false }
     }
-    return summarizeChunked(transcriptText)
+    return summarizeChunked(transcriptText, generation)
   }
 
   // ---------------------------------------------------------------- docs
 
-  async function createDoc(title, markdown, { parentToken, asUser } = {}) {
+  async function createDoc(title, content, { parentToken, asUser, format = 'markdown' } = {}) {
     mkdirSync(workDir, { recursive: true })
     const dir = await mkdtemp(join(workDir, 'doc-'))
     try {
-      const file = join(dir, 'doc.md')
-      writeFileSync(file, markdown)
+      const file = join(dir, format === 'xml' ? 'doc.xml' : 'doc.md')
+      writeFileSync(file, content)
       const result = await runCli([
         'docs', '+create',
         '--title', title,
         ...(parentToken ? ['--parent-token', parentToken] : []),
         ...(asUser ? ['--as', 'user'] : []),
-        '--doc-format', 'markdown',
+        '--doc-format', format,
         '--content', `@${relativePath(workDir, file)}`,
         '--format', 'json',
       ], 120000)
@@ -1733,6 +1765,7 @@ export function apply(ctx, config = {}) {
       // 引用块里的元信息（时间/时长/妙记原文）不是正文，跳过
       if (/^>\s*妙记原文\s*[:：]/.test(line)) continue
       if (/^>\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(line)) continue
+      if (/^>\s*生成模型 /.test(line) && readGenerationLabel(line)) continue
       const one = /^\*\*一句话\*\*\s*[:：]\s*(.*)$/.exec(line)
       if (one) {
         oneLiner = one[1].trim()
@@ -1810,6 +1843,7 @@ export function apply(ctx, config = {}) {
       todos: parsed.todos,
       topics: [],
       fromDoc: true,
+      modelInfo: readGenerationLabel(content),
     }
     record.delivery = { ...record.delivery, hydratedAt: now(), hydrateError: null }
     record.processing = { ...record.processing, stage: 'ready', lastError: null }
@@ -1953,6 +1987,7 @@ export function apply(ctx, config = {}) {
     const lines = [
       `> ${when} · ${minutes} 分钟${speakers.length ? ` · ${speakers.length} 位发言人` : ''}`,
       `> 妙记原文：${record.feishu?.url ?? ''}`,
+      ...(generated.modelInfo?.model ? [`> ${generationLabel(generated.modelInfo)}`] : []),
       ...(generated.chunked && generated.chunkCount
         ? [`> 全文分 ${generated.chunkCount} 段总结，覆盖全部逐字稿，没有截断`]
         : []),
@@ -2084,7 +2119,8 @@ export function apply(ctx, config = {}) {
       record.processing = { ...record.processing, stage: 'summarizing' }
       broadcastRev('stage:summarizing')
 
-      const generated = await summarizeTranscript(transcriptText)
+      const generation = await noteModel()
+      const generated = await summarizeTranscript(transcriptText, generation)
       if (disposed) return { ok: false, error: '插件已卸载，本次结果未写入' }
       record.generated = {
         title: clampText(generated.title, 40),
@@ -2094,6 +2130,7 @@ export function apply(ctx, config = {}) {
         topics: Array.isArray(generated.topics) ? generated.topics : [],
         chunked: Boolean(generated.chunked),
         chunkCount: Number(generated.chunkCount ?? 0),
+        modelInfo: generation.effective,
       }
 
       // 收敛检查：别的设备可能已经写过这条。按 token 读一次主索引（1 个接口），
@@ -2109,7 +2146,7 @@ export function apply(ctx, config = {}) {
         }
       }
 
-      record.processing = { ...record.processing, stage: 'delivering', lastError: null, model: currentModel().model }
+      record.processing = { ...record.processing, stage: 'delivering', lastError: null, model: generation.effective.model }
       broadcastRev('stage:delivering')
 
       if (settings.createDocs !== false) {
@@ -2510,7 +2547,7 @@ export function apply(ctx, config = {}) {
   }
   function getVideoHost() {
     videoHost ??= createDouyinHost({
-      dataDir, workDir, settings, runCli, callModel, createDoc,
+      dataDir, workDir, settings, runCli, callModel, createDoc, noteModel,
       notify: () => {
         broadcastRev('douyin')
         if (edgeBridge?.status().managed) updateEdgeBrowser()
@@ -2790,6 +2827,42 @@ export function apply(ctx, config = {}) {
             pollIntervalSec: syncIntervalSec(),
           })
         }
+        if (path === '/unearthed-favorites/model/settings') {
+          const llm = ctx.get('llm')
+          const providers = (llm?.listProviders?.() ?? []).map(({ id, name }) => ({ id, name }))
+          const provider = url.searchParams.get('provider')
+          const model = url.searchParams.get('model')
+          if (req.method === 'GET' && provider && !model) {
+            const models = providers.some(({ id }) => id === provider) ? await llm.listModels(provider) : []
+            return sendJson(res, 200, { ok: true, models: models.map(({ id, name }) => ({ id, name })) })
+          }
+          let selection = store.noteModel ?? null
+          if (req.method === 'POST') {
+            const body = await readBody(req)
+            if (disposed || !lockHeld || !acquireLock()) throw httpError(409, '请在运行收藏出土的 DSH 实例中修改设置')
+            const { provider = '', model = '', reasoningEffort = '' } = body
+            if ([provider, model, reasoningEffort].some((value) => typeof value !== 'string' || /[\r\n]/.test(value))
+              || Boolean(provider) !== Boolean(model) || (provider && !providers.some(({ id }) => id === provider))) {
+              throw httpError(400, '请选择可用的模型提供方和模型')
+            }
+            selection = { provider, model, reasoningEffort }
+            const { effective, efforts } = await noteModel(selection)
+            if (disposed || !lockHeld || !acquireLock()) throw httpError(409, '收藏出土已停止运行')
+            store.noteModel = selection
+            saveStore()
+            flushStore()
+            return sendJson(res, 200, { ok: true, providers, selection, effective, efforts })
+          }
+          if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: '请求方式不支持' })
+          const route = provider !== null && model !== null ? { provider, model, reasoningEffort: '' } : selection
+          try {
+            const { effective, efforts } = await noteModel(route)
+            return sendJson(res, 200, { ok: true, providers, selection, effective, efforts })
+          } catch (error) {
+            if (provider !== null) throw error
+            return sendJson(res, 200, { ok: true, providers, selection, efforts: [], modelError: error.message })
+          }
+        }
         if (path === '/unearthed-favorites/sync/settings') {
           if (req.method === 'POST') {
             const { pollIntervalSec } = await readBody(req)
@@ -2841,11 +2914,12 @@ export function apply(ctx, config = {}) {
             ], 40_000)
             if (disposed) return sendJson(res, 503, { ok: false, error: '插件已卸载' })
             const content = result.ok ? result.data?.data?.document?.content : ''
-            const markdown = String(content ?? '').trim().replace(/^# [^\n]* · 视频笔记\s*\n/, '').trim()
+            const markdown = videoNotePreview(content, record.delivery.docUrl)
             return sendJson(res, 200, {
               ok: true,
               item: publicRecord(record),
               markdown,
+              modelInfo: record.generated?.modelInfo ?? readGenerationLabel(content),
               hydrateError: result.ok ? null : result.error?.message ?? '读取飞书笔记失败',
             })
           }
@@ -2869,6 +2943,7 @@ export function apply(ctx, config = {}) {
             original: record.original ?? null,
             delivery: record.delivery ?? {},
             model: record.processing?.model ?? '',
+            modelInfo: record.generated?.modelInfo,
             updatedAt: record.updatedAt ?? 0,
             hydrateError: record.delivery?.hydrateError ?? null,
           })

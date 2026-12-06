@@ -46,7 +46,9 @@ export function parseFavorites(raw) {
 
 function publicItem(record) {
   const { id, title, url, status, error, noteUrl, minuteUrl, addedAt, source } = record
-  return { id, title, url, status, error, noteUrl, minuteUrl, addedAt, source, pendingWrite: status === 'confirm' ? record.pendingWrite : undefined }
+  return { id, title, url, status, error, minuteUrl, addedAt, source,
+    ...(status === 'ready' ? { noteUrl, transcriptUrl: record.transcriptDocUrl, modelInfo: record.modelInfo } : {}),
+    pendingWrite: status === 'confirm' ? record.pendingWrite : undefined }
 }
 
 const EDGE_ERRORS = {
@@ -198,8 +200,8 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
     return check(slot).catch(() => { lastFailure = services.now() })
   }
 
-  async function writeStep(record, status, action, fields) {
-    update(record, { status, pendingWrite: status })
+  async function writeStep(record, status, action, fields, pendingWrite = status) {
+    update(record, { status, pendingWrite })
     try {
       const value = await action()
       update(record, { ...fields(value), pendingWrite: null })
@@ -212,7 +214,7 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
   async function handle(record) {
     try {
       await verifyAccount()
-      if (!record.noteMd && !record.contentKind && !record.file && !record.fileToken) {
+      if (!record.noteMd && !record.noteDraft && !record.contentKind && !record.file && !record.fileToken) {
         update(record, { status: 'text' })
         const text = record.text || await services.text(record)
         if (typeof text === 'string' && text.trim()) update(record, { text: text.trim(), contentKind: '作品文本' })
@@ -226,7 +228,7 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
           update(record, { file })
         }
       }
-      if (!record.noteMd && !record.contentKind) {
+      if (!record.noteMd && !record.noteDraft && !record.contentKind) {
         if (!record.fileToken) {
           if (!services.fileExists?.(record.file) && services.fileExists) {
             update(record, { status: 'needs_video', file: '', error: '本地视频已找不到，可以重新补充' })
@@ -248,12 +250,24 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
         }
         update(record, { text, contentKind: '飞书逐字稿' })
       }
-      if (!record.noteMd) {
+      if (!record.noteMd && !record.noteDraft) {
         update(record, { status: 'summarizing' })
-        const noteMd = await services.summarize(record)
-        update(record, { noteMd })
+        const draft = await services.summarize(record)
+        update(record, typeof draft === 'string' ? { noteMd: draft } : { noteDraft: draft, modelInfo: draft.modelInfo })
       }
-      await writeStep(record, 'publishing', () => services.publish(record), ({ token, url }) => ({ noteToken: token, noteUrl: url, status: 'ready', error: '' }))
+      if (record.noteDraft && !record.transcriptDocToken) {
+        await writeStep(record, 'publishing', () => services.publishTranscript(record), ({ token, url }) => ({
+          transcriptDocToken: token, transcriptDocUrl: url,
+        }), 'publishing_transcript')
+      }
+      if (!record.noteToken) {
+        const prepared = record.noteDraft ? await services.prepareNote?.(record) : undefined
+        await writeStep(record, 'publishing', () => services.publish(record, prepared), ({ token, url }) => ({
+          noteToken: token, noteUrl: url,
+        }))
+      }
+      if (record.transcriptDocToken) await services.linkTranscript(record)
+      update(record, { status: 'ready', error: '', nextAt: 0 })
     } catch (error) {
       if (closed) return
       update(record, {
@@ -265,11 +279,11 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
 
   async function cleanupCompleted(record) {
     if (record.status !== 'ready' || !record.noteUrl || record.pendingWrite) return
-    if (!record.file && !record.text && !record.noteMd) return
+    if (!record.file && !record.text && !record.noteMd && !record.noteDraft) return
     if (record.file && !services.removeLocalVideo) return
     try {
       if (record.file) await services.removeLocalVideo(record)
-      if (!closed) update(record, { file: undefined, text: undefined, noteMd: undefined })
+      if (!closed) update(record, { file: undefined, text: undefined, noteMd: undefined, noteDraft: undefined })
     } catch {
       // Keep the cache reference so the next queue tick can retry.
     }
@@ -429,7 +443,8 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
     if (typeof existing === 'string' && existing.trim()) {
       const fields = await services.verifyExisting(record, existing.trim())
       if (record.pendingWrite !== step) throw new Error('该结果已经核对')
-      update(record, { ...fields, pendingWrite: null, status: fields.noteUrl ? 'ready' : 'queued', error: '', nextAt: 0 })
+      const status = fields.noteUrl && !record.transcriptDocToken ? 'ready' : 'queued'
+      update(record, { ...fields, pendingWrite: null, status, error: '', nextAt: 0 })
     } else if (retry === true) {
       update(record, { pendingWrite: null, status: 'queued', error: '', nextAt: 0 })
     } else {

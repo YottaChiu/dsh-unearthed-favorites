@@ -119,6 +119,25 @@ window.__ModuleLoader__.load({
   border: 1px solid var(--lm-border); border-radius: 10px;
   background: var(--lm-surface); box-shadow: 0 6px 18px rgb(0 0 0 / 15%);
 }
+.lm-model-settings-dialog {
+  width: min(400px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 20px;
+  overflow: auto;
+  color: var(--lm-text);
+  background: var(--lm-surface);
+  border: 1px solid var(--lm-border);
+  border-radius: 14px;
+  box-shadow: var(--lm-shadow-pop);
+}
+.lm-model-settings-dialog::backdrop { background: rgba(15, 17, 21, .24); }
+.lm-model-settings-dialog h2 { margin: 0 0 14px; font-size: 16px; line-height: 22px; }
+.lm-model-settings-panel { display: grid; gap: 12px; }
+.lm-model-settings-panel .lm-schedule-field { display: grid; gap: 4px; }
+.lm-model-settings-panel select { width: 100%; min-width: 0; min-height: 34px; }
+.lm-model-settings-panel p { margin: 0; overflow-wrap: anywhere; font-size: 12px; }
+.lm-model-settings-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .lm-douyin-form { margin-bottom: 10px; }
 .lm-douyin-form input {
   flex: 1 1 220px;
@@ -1036,6 +1055,7 @@ window.__ModuleLoader__.load({
      否则它会被压到一百多像素，长问题直接看不见。 */
   .lm-head { min-height: 56px; padding: 9px 12px 7px; gap: 8px; flex-wrap: wrap; row-gap: 7px; }
   .lm-head-spacer { display: none; }
+  .lm-model-settings { margin-left: auto; }
   .lm-body { padding: 0 12px 12px; gap: 12px; }
   .lm-list-pane { flex: 1 1 auto; max-width: none; }
   .lm-detail { display: none; }
@@ -1827,6 +1847,11 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    function modelDescription(info) {
+      if (!info?.model) return ''
+      return `模型 ${[info.provider, info.model].filter(Boolean).join(' / ')} · 推理 ${info.reasoningEffort || '模型默认（未报告）'}`
+    }
+
     function DetailContent(props) {
       const detail = props.detail
       const item = detail.item
@@ -1858,7 +1883,7 @@ window.__ModuleLoader__.load({
       const todos = Array.isArray(generated.todos) ? generated.todos : []
       const topics = Array.isArray(generated.topics) ? generated.topics : []
       const doneCount = todos.filter((todo, index) => doneTodos[index]).length
-      const model = detail.model || ''
+      const model = modelDescription(detail.modelInfo) || (detail.model ? `模型 ${detail.model}` : '')
       const updatedAt = detail.updatedAt ? new Date(detail.updatedAt) : null
 
       return h(React.Fragment, null,
@@ -1910,7 +1935,7 @@ window.__ModuleLoader__.load({
           onFetch: () => props.onLoadTranscript(item.token),
         }),
         h('div', { className: 'lm-foot' },
-          model ? h('span', { className: 'lm-foot-item' }, `模型 ${model}`) : null,
+          model ? h('span', { className: 'lm-foot-item' }, model) : null,
           generated.fromDoc ? h('span', { className: 'lm-foot-item' }, '正文回读自飞书文档') : null,
           (item.transcriptChars && !transcriptRaw)
             ? h('span', { className: 'lm-foot-item' }, `逐字稿 ${formatChars(item.transcriptChars)} 未留存`)
@@ -1948,6 +1973,7 @@ window.__ModuleLoader__.load({
                 }))),
             h('div', { className: 'lm-detail-meta' },
               h('span', null, '抖音'),
+              detail.modelInfo?.model ? h('span', null, modelDescription(detail.modelInfo)) : null,
               item.createTime ? h('span', null, relativeTime(item.createTime)) : null,
               h('span', { className: 'lm-pill', 'data-tone': 'ok' },
                 h('span', { className: 'lm-pill-dot' }), '已整理')))),
@@ -2200,6 +2226,127 @@ window.__ModuleLoader__.load({
       needs_video: '需补充视频', failed: '处理失败', confirm: '待核对飞书写入结果',
     }
 
+    function NoteModelSettings() {
+      const dialog = useRef(null)
+      const [configuration, setConfiguration] = useState(null)
+      const [selection, setSelection] = useState({ provider: '', model: '', reasoningEffort: '' })
+      const [models, setModels] = useState([])
+      const [resolved, setResolved] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [loading, setLoading] = useState(false)
+      const [feedback, setFeedback] = useState(null)
+      const { provider, model, reasoningEffort } = selection
+      const hasConfiguration = Boolean(configuration)
+      const saved = configuration?.selection
+      const changed = provider !== (saved?.provider || '') || model !== (saved?.model || '')
+        || reasoningEffort !== (saved?.reasoningEffort || '')
+      const selectedRoute = provider && !model ? null : resolved?.effective
+      const preview = changed && selectedRoute
+        ? { ...selectedRoute, reasoningEffort: reasoningEffort || selectedRoute.reasoningEffort }
+        : configuration?.effective
+
+      async function load() {
+        setBusy(true)
+        setFeedback(null)
+        try {
+          const result = await api('/model/settings')
+          if (!result.ok) throw new Error(result.error || '读取纪要模型失败')
+          setSelection(result.selection ?? { provider: '', model: '', reasoningEffort: '' })
+          setConfiguration(result)
+        } catch (error) {
+          setFeedback({ error: true, text: error.message.includes('unknown route')
+            ? 'DSH 仍在运行旧版插件。请退出并重新打开 DSH。'
+            : error.message })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      useEffect(() => {
+        if (!hasConfiguration) return
+        let ignore = false
+        setModels([])
+        setResolved(null)
+        setLoading(true)
+        const queries = [
+          provider ? api('/model/settings?' + new URLSearchParams({ provider })) : Promise.resolve({ ok: true, models: [] }),
+          model || !provider ? api('/model/settings?' + new URLSearchParams({ provider, model })) : Promise.resolve(null),
+        ]
+        Promise.all(queries).then(([available, info]) => {
+          if (ignore) return
+          if (!available.ok || (info && !info.ok)) throw new Error(info?.error || available.error || '读取可用模型失败')
+          setModels(available.models)
+          setResolved(info)
+        }).catch((error) => {
+          if (!ignore) setFeedback({ error: true, text: error.message })
+        }).finally(() => {
+          if (!ignore) setLoading(false)
+        })
+        return () => { ignore = true }
+      }, [hasConfiguration, provider, model])
+
+      async function save(event) {
+        event.preventDefault()
+        setBusy(true)
+        setFeedback(null)
+        try {
+          const result = await api('/model/settings', { method: 'POST', body: JSON.stringify(selection) })
+          if (!result.ok) throw new Error(result.error || '保存纪要模型失败')
+          setConfiguration(result)
+          setFeedback({ text: '已保存' })
+        } catch (error) {
+          setFeedback({ error: true, text: error.message })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const options = (values, selected) => [
+        ...(selected && !values.some(({ id }) => id === selected) ? [{ id: selected, name: selected }] : []),
+        ...values,
+      ].map(({ id, name }) => h('option', { value: id, key: id }, name || id))
+      return h(React.Fragment, null,
+      h('button', { type: 'button', className: 'lm-btn lm-btn-quiet lm-model-settings', 'aria-haspopup': 'dialog', onClick: (event) => {
+        const sync = event.currentTarget.closest('.lm-head')?.querySelector('.lm-sync-settings[open]')
+        if (sync) sync.open = false
+        dialog.current.showModal()
+        if (!busy) load()
+      } }, '纪要模型'),
+      h('dialog', { ref: dialog, className: 'lm-model-settings-dialog', 'aria-label': '纪要模型' },
+      h('h2', null, '纪要模型'),
+      h('form', { className: 'lm-model-settings-panel', onSubmit: save },
+        configuration ? h(React.Fragment, null,
+          h('p', null, changed
+            ? modelDescription(selectedRoute && preview) || (loading ? '正在读取模型…' : '请选择模型')
+            : modelDescription(preview) || configuration.modelError || '尚无可用模型'),
+          h('label', { className: 'lm-schedule-field' }, '提供方',
+            h('select', { value: provider, disabled: busy, onChange: (event) => {
+              setFeedback(null)
+              setSelection({ provider: event.target.value, model: '', reasoningEffort: '' })
+            } }, h('option', { value: '' }, '跟随 DSH 默认模型'), options(configuration.providers, provider))),
+          provider ? h('label', { className: 'lm-schedule-field' }, '模型',
+            h('select', { value: model, disabled: busy || loading, required: true, onChange: (event) => {
+              setFeedback(null)
+              setSelection({ provider, model: event.target.value, reasoningEffort: '' })
+            } }, h('option', { value: '' }, '请选择模型'), options(models, model))) : null,
+          h('label', { className: 'lm-schedule-field' }, '推理档位',
+            h('select', { value: reasoningEffort, disabled: busy || loading || !resolved?.efforts?.length,
+              onChange: (event) => {
+                setFeedback(null)
+                setSelection({ provider, model, reasoningEffort: event.target.value })
+              },
+            }, h('option', { value: '' }, resolved?.effective?.reasoningEffort
+              ? `模型默认（${resolved.effective.reasoningEffort}）` : '模型默认'), options(resolved?.efforts ?? [], reasoningEffort))),
+        ) : busy ? h('p', null, '正在读取模型…') : h('button', { type: 'button', className: 'lm-btn', onClick: load }, '重试'),
+        feedback ? h('p', { role: feedback.error ? 'alert' : 'status' }, feedback.text) : null,
+        h('div', { className: 'lm-model-settings-actions' },
+          h('button', { type: 'button', className: 'lm-btn lm-btn-quiet', onClick: () => dialog.current.close() }, '关闭'),
+          configuration ? h('button', {
+            type: 'submit', className: 'lm-btn lm-btn-primary',
+            disabled: busy || loading || !changed || (Boolean(provider) && !model),
+          }, busy ? '保存中…' : '保存') : null))))
+    }
+
     function SyncSettings({ seconds, onSaved }) {
       const [saving, setSaving] = useState(false)
       const [error, setError] = useState('')
@@ -2222,7 +2369,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('details', { className: 'lm-sync-settings', ref: menu },
+      return h('details', { name: 'lm-header-settings', className: 'lm-sync-settings', ref: menu },
         h('summary', { className: 'lm-btn lm-btn-quiet', title: '飞书同步设置' }, '同步设置'),
         h('form', { className: 'lm-sync-settings-panel lm-schedule-form', onSubmit: save },
           h('label', { className: 'lm-schedule-field' }, '飞书同步间隔',
@@ -2505,7 +2652,11 @@ window.__ModuleLoader__.load({
             },
           }, h('input', {
             value: existing, onChange: (event) => setExisting(event.target.value), maxLength: 1000,
-            'aria-label': '已有飞书结果', placeholder: item.pendingWrite === 'uploading' ? '已有云盘文件链接或标识' : '已有妙记或飞书笔记链接',
+            'aria-label': '已有飞书结果', placeholder: ({
+              uploading: '已有云盘文件链接或标识',
+              submitting: '已有飞书妙记链接',
+              publishing_transcript: '已有飞书文字记录链接',
+            })[item.pendingWrite] ?? '已有飞书笔记链接',
           }), h('button', { type: 'submit', className: 'lm-btn', disabled: busy || !existing.trim() }, '使用已有结果'),
           button('确认飞书未创建，重试', () => request('reconcile', { id: item.id, retry: true })),
           button('取消', () => setReconciling(''))) : null,
@@ -3147,6 +3298,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'lm-btn', 'aria-pressed': showDouyin,
             onClick: () => setShowDouyin(true) },
           douyinCount ? `抖音收藏 · ${douyinCount} 待选` : '抖音收藏')),
+        h(NoteModelSettings),
         showDouyin ? null : h(React.Fragment, null,
         h('div', { className: 'lm-head-spacer' }),
         h('div', {

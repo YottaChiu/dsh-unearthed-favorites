@@ -19,6 +19,7 @@
     "client.js",
     "douyin.js",
     "douyin-host.js",
+    "douyin-note.js",
     "douyin-media.js",
     "douyin-notifications.js",
     "edge-bridge.js",
