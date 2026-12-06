@@ -1692,6 +1692,8 @@ window.__ModuleLoader__.load({
 
     function FailureCard(props) {
       const item = props.item
+      const [existing, setExisting] = useState('')
+      const pending = item.pendingNoteWrite
       const note = props.hasContent
         ? '上次生成的纪要已保留，这次失败只影响本次更新。'
         : item.transcriptChars
@@ -1702,7 +1704,17 @@ window.__ModuleLoader__.load({
         h('div', { className: 'lm-fail-body' },
           h('div', { className: 'lm-fail-text' }, item.error || '未知错误'),
           h('div', { className: 'lm-fail-actions' },
-            h('button', {
+            pending ? h('form', {
+              className: 'lm-douyin-form',
+              onSubmit: (event) => { event.preventDefault(); if (existing.trim()) props.onProcess({ existing: existing.trim() }) },
+            }, h('input', {
+              value: existing, onChange: (event) => setExisting(event.target.value), maxLength: 1000,
+              'aria-label': '已有飞书文档链接',
+              placeholder: pending === 'transcript' ? '已有飞书文字记录链接' : '已有飞书内容纪要链接',
+            }), h('button', { type: 'submit', className: 'lm-btn', disabled: props.busy || props.busyElsewhere || !existing.trim() }, '使用已有文档'),
+            h('button', { type: 'button', className: 'lm-btn', disabled: props.busy || props.busyElsewhere,
+              onClick: () => props.onProcess({ retryWrite: true }),
+            }, '确认飞书未创建，重试')) : h('button', {
               type: 'button',
               className: 'lm-btn lm-btn-outline',
               onClick: props.onProcess,
@@ -1715,7 +1727,7 @@ window.__ModuleLoader__.load({
     function StartCard(props) {
       return h(EmptyState, {
         title: '这条妙记还没整理',
-        desc: '基于完整逐字稿生成标题、一句话结论和分节纪要，并写入飞书文档。',
+        desc: '基于逐字稿生成内容纪要和文字记录，章节、原话及待办可以跳回来源。',
         icon: h(IconSparkle, { size: 21 }),
         actions: [
           h('button', {
@@ -1915,7 +1927,8 @@ window.__ModuleLoader__.load({
               todo.who ? h('span', { className: 'lm-tag' }, todo.who) : null,
               todo.due
                 ? h('span', { className: 'lm-tag', 'data-kind': 'due' }, h(IconClock, { size: 10 }), todo.due)
-                : null)))))
+                : null,
+              safeHref(todo.sourceUrl) ? h('a', { href: safeHref(todo.sourceUrl), target: '_blank', rel: 'noreferrer' }, '原文') : null)))))
           : null,
         topics.length
           ? h('div', { className: 'lm-section' },
@@ -2148,7 +2161,16 @@ window.__ModuleLoader__.load({
             'aria-label': '打开纪要文档',
           }, h(IconDoc, { size: 14 }), h('span', { className: 'lm-btn-label' }, '纪要'))
           : null,
-        item.status === 'skipped'
+        item.transcriptDocUrl
+          ? h('a', {
+            className: 'lm-btn lm-btn-quiet lm-btn-icon',
+            href: item.transcriptDocUrl,
+            target: '_blank',
+            rel: 'noreferrer',
+            title: '打开文字记录',
+          }, h(IconDoc, { size: 14 }), h('span', { className: 'lm-btn-label' }, '文字记录'))
+          : null,
+        item.status === 'skipped' || item.pendingNoteWrite
           ? null
           : h('button', {
             type: 'button',
@@ -3120,7 +3142,7 @@ window.__ModuleLoader__.load({
         }
       }, [pushToast])
 
-      const runProcess = useCallback(async () => {
+      const runProcess = useCallback(async ({ existing, retryWrite } = {}) => {
         const token = selectedRef.current
         if (!token || workingRef.current) return
         workingRef.current = token
@@ -3136,14 +3158,14 @@ window.__ModuleLoader__.load({
             : previous
         ))
         try {
-          const result = await api('/process', { method: 'POST', body: JSON.stringify({ token }) })
+          const result = await api('/process', { method: 'POST', body: JSON.stringify({ token, existing, retryWrite }) })
           if (!result.ok) {
             setError(result.error || '处理失败')
             pushToast('err', result.error || '处理失败')
           } else if (result.skipped) {
             pushToast('warn', '逐字稿太短，已跳过这条妙记')
           } else {
-            pushToast('ok', '纪要已生成，并写入飞书文档与索引')
+            pushToast('ok', result.record?.transcriptDocUrl ? '内容纪要和文字记录已写入飞书' : '纪要已就绪')
           }
           setTick((value) => value + 1)
         } catch (processError) {

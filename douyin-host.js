@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { createDouyinQueue, parseFavorites } from './douyin.js'
 import { cleanVideoFilename, createDouyinCli, defaultBinary, downloadDouyinVideo, importDouyinTracks, resolveDouyinWork, stageVideo } from './douyin-media.js'
-import { BACKLINK_TITLE, buildVideoNote, buildVideoTranscript, escapeDocXml, summarizeVideoNote, transcriptAnchors } from './douyin-note.js'
+import { BACKLINK_TITLE, NOTE_LABEL, buildVideoNote, buildVideoTranscript, escapeDocXml, matchesTranscript, noteDocumentTitle, summarizeVideoNote, transcriptAnchors } from './douyin-note.js'
 
 function rejectLark(result, fallback) {
   const error = new Error(result.error?.message || fallback)
@@ -76,6 +76,62 @@ export function mountDouyinTools(ctx, openHost) {
   })
 }
 
+export function createNoteDelivery({ runCli, createNoteDoc }) {
+  async function fetchDoc(doc, args, fallback) {
+    const result = await runCli(['docs', '+fetch', '--as', 'user', '--doc', doc, ...args], 40_000)
+    if (!result.ok) rejectLark(result, fallback)
+    const document = result.data?.data?.document
+    if (typeof document?.content !== 'string') throw new Error(fallback)
+    return document
+  }
+
+  async function readAnchors(record) {
+    const document = await fetchDoc(record.transcriptDocToken,
+      ['--doc-format', 'xml', '--detail', 'with-ids'], '无法读取飞书文字记录的段落位置')
+    const anchors = transcriptAnchors(document.content, record.noteDraft.paragraphs)
+    for (const { id } of record.noteDraft.paragraphs) {
+      if (!anchors.has(id)) throw new Error(`飞书文字记录缺少第 ${id} 段的跳转位置`)
+    }
+    return anchors
+  }
+
+  return {
+    fetchDoc,
+    readAnchors,
+    publishTranscript(record) {
+      return createNoteDoc(noteDocumentTitle(record, '文字记录'), buildVideoTranscript(record, record.noteDraft), 'xml')
+    },
+    async prepareNote(record) {
+      return buildVideoNote(record, record.noteDraft, await readAnchors(record))
+    },
+    async linkTranscript(record) {
+      const document = await fetchDoc(record.transcriptDocToken,
+        ['--scope', 'keyword', '--keyword', `${NOTE_LABEL}|${BACKLINK_TITLE}`, '--context-after', '1', '--detail', 'with-ids'],
+        '无法读取文字记录的纪要入口')
+      const href = `href="${escapeDocXml(record.noteUrl)}"`
+      const metadata = /<blockquote\b[^>]*\bid="([a-z\d]+)"[^>]*>(?:(?!<\/blockquote>)[\s\S])*?内容纪要：(?:(?!<\/blockquote>)[\s\S])*?<\/blockquote>/i.exec(document.content)
+      const legacy = /<h1\b[^>]*\bid="([a-z\d]+)"[^>]*>图文纪要<\/h1>/i.exec(document.content)
+      if ((metadata?.[0] ?? document.content).includes(href)) return
+      const blockId = metadata?.[1] ?? legacy?.[1]
+      if (!blockId || !Number.isSafeInteger(document.revision_id) || document.revision_id < 1) {
+        throw new Error('找不到可更新的文字记录纪要入口')
+      }
+      const backlink = `<a ${href}>返回内容纪要</a>`
+      const content = metadata
+        ? metadata[0].replace(/ id="[^"]*"/g, '').replace(/(内容纪要：)(?:待生成|<a\b[^>]*>[\s\S]*?<\/a>)(?=<\/p>)/, `$1${backlink}`)
+        : `<p>${backlink}</p>`
+      if (metadata && !content.includes(href)) throw new Error('文字记录的回链行已被修改')
+      const result = await runCli([
+        'docs', '+update', '--as', 'user', '--doc', record.transcriptDocToken,
+        '--command', metadata ? 'block_replace' : 'block_insert_after', '--block-id', blockId,
+        '--revision-id', String(document.revision_id), '--doc-format', 'xml',
+        '--content', content, '--format', 'json',
+      ], 120_000)
+      if (!result.ok) rejectLark(result, '写入文字记录的纪要回链失败')
+    },
+  }
+}
+
 export function createDouyinHost({ dataDir, workDir, settings, runCli, callModel, createDoc, noteModel, notify }) {
   const storePath = join(dataDir, 'douyin.json')
   const mediaDir = join(dataDir, 'douyin-media')
@@ -95,14 +151,6 @@ export function createDouyinHost({ dataDir, workDir, settings, runCli, callModel
     notify()
   }
 
-  async function fetchDoc(doc, args, fallback) {
-    const result = await runCli(['docs', '+fetch', '--as', 'user', '--doc', doc, ...args], 40_000)
-    if (!result.ok) rejectLark(result, fallback)
-    const document = result.data?.data?.document
-    if (typeof document?.content !== 'string') throw new Error(fallback)
-    return document
-  }
-
   async function createVideoDoc(title, content, format) {
     try {
       const doc = await createDoc(title, content, { parentToken: settings.douyinFolderToken, asUser: true, format })
@@ -114,6 +162,8 @@ export function createDouyinHost({ dataDir, workDir, settings, runCli, callModel
     }
   }
 
+  const delivery = createNoteDelivery({ runCli, createNoteDoc: createVideoDoc })
+  const { fetchDoc } = delivery
   const services = {
     now: Date.now, read, write, notify,
     account: cli.account,
@@ -193,32 +243,7 @@ export function createDouyinHost({ dataDir, workDir, settings, runCli, callModel
       const draft = await summarizeVideoNote(record, (input) => callModel({ ...input, generation }))
       return { ...draft, modelInfo: generation?.effective }
     },
-    publishTranscript(record) {
-      return createVideoDoc(`${record.title} · 文字记录`, buildVideoTranscript(record, record.noteDraft), 'xml')
-    },
-    async prepareNote(record) {
-      const document = await fetchDoc(record.transcriptDocToken,
-        ['--scope', 'outline', '--max-depth', '2', '--detail', 'with-ids'], '无法读取飞书文字记录的段落位置')
-      return buildVideoNote(record, record.noteDraft, transcriptAnchors(document.content))
-    },
-    async linkTranscript(record) {
-      const document = await fetchDoc(record.transcriptDocToken,
-        ['--scope', 'keyword', '--keyword', BACKLINK_TITLE, '--context-after', '1', '--detail', 'with-ids'],
-        '无法读取文字记录的纪要入口')
-      const href = `href="${escapeDocXml(record.noteUrl)}"`
-      if (document.content.includes(href)) return
-      const heading = /<h1\b[^>]*\bid="([a-z\d]+)"[^>]*>图文纪要<\/h1>/i.exec(document.content)?.[1]
-      if (!heading || !Number.isSafeInteger(document.revision_id) || document.revision_id < 1) {
-        throw new Error('找不到可更新的文字记录纪要入口')
-      }
-      const result = await runCli([
-        'docs', '+update', '--as', 'user', '--doc', record.transcriptDocToken,
-        '--command', 'block_insert_after', '--block-id', heading,
-        '--revision-id', String(document.revision_id), '--doc-format', 'xml',
-        '--content', `<p><a ${href}>返回图文纪要</a></p>`, '--format', 'json',
-      ], 120_000)
-      if (!result.ok) rejectLark(result, '写入文字记录的纪要回链失败')
-    },
+    ...delivery,
     async verifyExisting(record, input) {
       if (record.pendingWrite === 'uploading') {
         const fileToken = input.replace(/^https:\/\/[^/]+\/file\/([a-z\d]+)(?:[/?#].*)?$/i, '$1')
@@ -251,11 +276,10 @@ export function createDouyinHost({ dataDir, workDir, settings, runCli, callModel
         return { minuteToken: token, minuteUrl: url.origin + url.pathname }
       }
       if (kind === 'docx' && record.pendingWrite === 'publishing_transcript') {
-        const document = await fetchDoc(token, [
-          '--scope', 'keyword', '--keyword', BACKLINK_TITLE, '--context-before', '1', '--context-after', '1',
-        ], '无法核对已有文字记录')
+        const document = await fetchDoc(token, ['--doc-format', 'xml'], '无法核对已有文字记录')
         if (!document.content.includes(`href="${escapeDocXml(record.url)}"`)
-          || !/<h1\b[^>]*>文字记录<\/h1>/.test(document.content)) {
+          || !(matchesTranscript(document.content, record.noteDraft?.paragraphs ?? [])
+            || /<h1\b[^>]*>文字记录<\/h1>/.test(document.content))) {
           throw new Error('这个链接不是该抖音作品的文字记录')
         }
         return { transcriptDocToken: token, transcriptDocUrl: url.origin + url.pathname }
@@ -271,7 +295,7 @@ export function createDouyinHost({ dataDir, workDir, settings, runCli, callModel
       throw new Error('飞书链接类型和当前步骤不匹配')
     },
     async publish(record, prepared) {
-      if (record.noteDraft) return createVideoDoc(`${record.title} · 视频笔记`, prepared, 'xml')
+      if (record.noteDraft) return createVideoDoc(noteDocumentTitle(record, NOTE_LABEL), prepared, 'xml')
       const source = [
         `原视频 [在抖音打开](${record.url})`,
         `内容来源 ${record.contentKind}`,
@@ -280,7 +304,7 @@ export function createDouyinHost({ dataDir, workDir, settings, runCli, callModel
       const lines = record.text.split('\n').filter((line) => line.trim())
       const excerpt = lines.join('\n').slice(0, 360).split('\n').map((line) => `> ${line}`).join('\n')
       const markdown = [source.join('\n\n'), record.noteMd, `## 原文摘录\n\n${excerpt}`].join('\n\n')
-      return createVideoDoc(`${record.title} · 视频笔记`, markdown, 'markdown')
+      return createVideoDoc(noteDocumentTitle(record, NOTE_LABEL), markdown, 'markdown')
     },
   }
   const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(settings.douyinCheckTime) ? settings.douyinCheckTime : '05:20'

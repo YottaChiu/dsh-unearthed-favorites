@@ -253,7 +253,9 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
       if (!record.noteMd && !record.noteDraft) {
         update(record, { status: 'summarizing' })
         const draft = await services.summarize(record)
-        update(record, typeof draft === 'string' ? { noteMd: draft } : { noteDraft: draft, modelInfo: draft.modelInfo })
+        update(record, typeof draft === 'string' ? { noteMd: draft } : {
+          noteDraft: draft, modelInfo: draft.modelInfo, generatedAt: new Date(services.now()).toISOString(),
+        })
       }
       if (record.noteDraft && !record.transcriptDocToken) {
         await writeStep(record, 'publishing', () => services.publishTranscript(record), ({ token, url }) => ({

@@ -249,9 +249,10 @@ test('retries a failed transcript backlink without recreating either document', 
 })
 
 test('renders ordered chapter anchors and only complete, verbatim quotes across transcript paragraphs', async () => {
-  const { buildVideoNote, buildVideoTranscript, summarizeVideoNote, transcriptAnchors, videoNotePreview } = await import('../douyin-note.js')
+  const { buildVideoNote, buildVideoTranscript, noteDocumentTitle, summarizeVideoNote, transcriptAnchors, videoNotePreview } = await import('../douyin-note.js')
   const record = {
-    ...first,
+    ...first, title: '矩阵思维', sourceAt: Date.parse('2026-11-03T17:30:00Z'),
+    generatedAt: '2026-12-06T13:34:47.478Z',
     contentKind: '飞书逐字稿',
     minuteUrl: 'https://my.feishu.cn/minutes/Minute',
     transcriptDocUrl: 'https://my.feishu.cn/docx/Transcript',
@@ -274,13 +275,23 @@ test('renders ordered chapter anchors and only complete, verbatim quotes across 
     })
   })
   const transcript = buildVideoTranscript(record, draft)
+  assert.match(transcript, /生成时间：2026-12-06 21:34（GMT\+08）/)
   assert.doesNotMatch(transcript, /Keywords/)
   assert.match(transcript, /视频到 00:03:15 以后保存。/)
-  assert.match(transcript, /<h2>第 2 段 · 00:02:03 · 小林<\/h2>[\s\S]*算副业收益要扣除成本，/)
-  const anchors = transcriptAnchors('<outline><h2 id="Block1">第 1 段 · 00:00:00</h2><h2 id="Block2">第 2 段 · 00:02:03</h2><h2 id="Block3">第 3 段 · 00:02:04</h2></outline>')
+  assert.match(transcript, /<span text-color="gray">小林 00:02:03<\/span><br\/>算副业收益要扣除成本，/)
+  assert.doesNotMatch(transcript, /<h[12]|第 \d+ 段/)
+  assert.equal(noteDocumentTitle(record, '内容纪要'), '矩阵思维 · 内容纪要 · 2026-11-04')
+  assert.equal(noteDocumentTitle(record, '文字记录'), '矩阵思维 · 文字记录 · 2026-11-04')
+  let paragraph = 0
+  const anchors = transcriptAnchors(transcript.replace(/<p>(?=<span)/g, () => '<p id="Block' + (++paragraph) + '">'), draft.paragraphs)
   const note = buildVideoNote(record, { ...draft, modelInfo: { provider: 'custom', model: 'pro', reasoningEffort: 'high' } }, anchors)
-  assert.match(note, /生成模型 custom \/ pro · 推理档位 high/)
-  assert.match(note, /<whiteboard type="mermaid">/)
+  assert.match(note, /妙记原文：<a href="https:\/\/my\.feishu\.cn\/minutes\/Minute">https:\/\/my\.feishu\.cn\/minutes\/Minute<\/a><br\/>生成模型 custom \/ pro · 推理档位 high<br\/>生成时间：2026-12-06 21:34（GMT\+08）/)
+  assert.doesNotMatch(note, /T13:34:47/)
+  assert.match(note, /<whiteboard type="svg">[\s\S]*考虑成本和耗时/)
+  assert.doesNotMatch(note.split('<h1>总结</h1>')[0], /文字记录/)
+  assert.match(note, /<h1>相关链接<\/h1>[\s\S]*>文字记录<\/a>/)
+  assert.match(note, /<h1>智能章节<\/h1>[\s\S]*<a[^>]*\?t=123000">02:03<\/a> <b>副业收益<\/b>/)
+  assert.doesNotMatch(note, /<h2>副业收益<\/h2>/)
   assert.match(note, /#Block1[^]*#Block2/)
   assert.match(note, /\?t=123000/)
   assert.match(note, /算副业收益要扣除成本，还要计入所有耗时。/)
@@ -292,6 +303,28 @@ test('renders ordered chapter anchors and only complete, verbatim quotes across 
   ].join('\n'), record.transcriptDocUrl)
   assert.match(preview, /核心观点[\s\S]*在飞书查看画板[\s\S]*\*\*学习\*\* · 按目标排序/)
   assert.doesNotMatch(preview, /<title>|<callout|flowchart|\|-\|-\|/)
+})
+
+test('shared minutes keep a decision, assigned action and open question linked to their source', async () => {
+  const { buildVideoNote, buildVideoTranscript, summarizeVideoNote } = await import('../douyin-note.js')
+  const minuteUrl = 'https://my.feishu.cn/minutes/Meeting'
+  const record = {
+    contentKind: '飞书逐字稿', minuteUrl, transcriptDocUrl: 'https://my.feishu.cn/docx/Transcript',
+    text: '林 00:00:00.000\n确定周三发布。\n王 00:00:35.000\n我周二下班前完成验收。\n林 00:01:00.000\n上线通知的范围还得确认。',
+  }
+  const draft = await summarizeVideoNote(record, async () => JSON.stringify({
+    title: '发布安排', summary: '确定周三发布。',
+    decisions: [{ start: 1, text: '周三发布' }, { start: 99, text: '错误决定' }],
+    todos: [{ start: 2, who: '王', what: '完成验收', due: '周二下班前' }],
+    openQuestions: [{ start: 3, text: '通知范围' }],
+  }))
+  assert.equal(draft.title, '发布安排')
+  const note = buildVideoNote(record, draft, new Map([[1, 'Decided'], [2, 'Committed'], [3, 'Open']]))
+  assert.match(note, /<h1>关键决策<\/h1>[\s\S]*周三发布[\s\S]*#Decided/)
+  assert.match(note, /<h2>待办<\/h2>[\s\S]*王：完成验收（周二下班前）[\s\S]*#Committed/)
+  assert.match(note, /待确认事项[\s\S]*通知范围[\s\S]*#Open/)
+  assert.doesNotMatch(note, /错误决定|抖音原视频|<whiteboard/)
+  assert.match(buildVideoTranscript(record, draft), /href="https:\/\/my.feishu.cn\/minutes\/Meeting"/)
 })
 
 test('custom Douyin schedules persist and polling checks only once after downtime', async () => {
