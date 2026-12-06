@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>抖音助手</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+    body { box-sizing: border-box; width: 310px; padding: 14px; margin: 0; }
+    h1 { font-size: 17px; margin: 0 0 10px; }
+    form { display: grid; gap: 8px; }
+    input, button { box-sizing: border-box; border: 1px solid GrayText; border-radius: 6px; padding: 8px; font: inherit; }
+    button { cursor: pointer; }
+    p { margin: 10px 0; }
+  </style>
+</head>
+<body>
+  <h1>收藏出土 · 抖音助手</h1>
+  <p id="status" role="status">等待配对</p>
+  <form>
+    <label for="pairing">工作台配对信息</label>
+    <input id="pairing" type="password" required autocomplete="off" spellcheck="false">
+    <button>连接工作台</button>
+  </form>
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

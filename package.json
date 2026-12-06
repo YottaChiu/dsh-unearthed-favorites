@@ -1,0 +1,57 @@
+{
+  "name": "dsh-unearthed-favorites",
+  "version": "0.6.1",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "description": "收藏出土 · 抖音收藏自动转妙记，也能把飞书妙记整理成会议纪要",
+  "engines": {
+    "dsh": "^0.2.2-rc.1"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "douyin.js",
+    "douyin-host.js",
+    "douyin-media.js",
+    "douyin-notifications.js",
+    "edge-bridge.js",
+    "edge-browser.js",
+    "edge-extension",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YottaChiu/dsh-unearthed-favorites.git"
+  },
+  "homepage": "https://github.com/YottaChiu/dsh-unearthed-favorites#readme",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "feishu",
+    "lark",
+    "minutes",
+    "meeting-notes"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

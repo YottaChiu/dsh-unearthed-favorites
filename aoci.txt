@@ -1,0 +1,7 @@
+#AOCI-ROOT-MANIFEST: 1
+#Format-Version: cognition-volumes/v1
+#Locale: zh-CN
+#Project: 收藏出土（dsh-unearthed-favorites）是 DSH 插件，将选中的抖音收藏整理成飞书笔记，也可整理飞书妙记和会议逐字稿。
+#Global-Invariants: 收藏出土独立管理本地队列、浏览器配对和飞书索引，索引必须匹配本项目专属标识。飞书写入结果不明时先核对；抖音作品 ID 保留为字符串。
+#Volume: id=meta kind=meta path=aoci.meta.txt format=meta-v1 depends=- state=enabled
+#Volume: id=code kind=code path=aoci.code.txt format=object-fras-v2 depends=meta state=enabled

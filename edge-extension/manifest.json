@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "收藏出土 · 抖音助手",
+  "version": "0.1.0",
+  "description": "将抖音收藏任务的音视频轨道交给本机收藏出土。",
+  "minimum_chrome_version": "120",
+  "permissions": ["alarms", "scripting", "storage", "webRequest"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://www.douyin.com/*",
+    "https://*.douyinvod.com/*"
+  ],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "popup.html" }
+}

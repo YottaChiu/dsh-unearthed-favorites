@@ -1,0 +1,534 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createDouyinQueue, parseFavorites, scheduledSlot } from '../douyin.js'
+
+const first = { id: '7666124291923024241', title: '第一个视频', url: 'https://www.douyin.com/video/7666124291923024241' }
+const second = { id: '7666124291923024242', title: '另一个视频', url: 'https://www.douyin.com/video/7666124291923024242' }
+
+test('the workspace lists, searches and reads completed Douyin notes from Feishu', async (t) => {
+  const { apply } = await import('../index.js')
+  const { mkdir, mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { Readable } = await import('node:stream')
+  const home = await mkdtemp(join(tmpdir(), 'douyin-workspace-'))
+  const disposers = []
+  t.after(async () => {
+    disposers.reverse().forEach((dispose) => dispose?.())
+    await rm(home, { recursive: true, force: true })
+  })
+  const dir = join(home, 'unearthed-favorites')
+  await mkdir(dir)
+  const legacyDir = join(home, 'lark-minutes')
+  const legacyStore = JSON.stringify({ index: { token: 'LegacyIndex' } })
+  await mkdir(legacyDir)
+  await writeFile(join(legacyDir, 'store.json'), legacyStore)
+  const noteUrl = 'https://my.feishu.cn/docx/DouyinNote'
+  const minuteUrl = 'https://my.feishu.cn/minutes/DouyinMinute'
+  const markdown = '# 第一个视频 · 视频笔记\n\n**一句话总结**\n已整理内容\n\n## 原文摘录\n正文'
+  await writeFile(join(dir, 'douyin.json'), JSON.stringify({
+    items: {
+      [first.id]: { ...first, status: 'ready', addedAt: 1790000000000, noteUrl, minuteUrl },
+      [second.id]: { ...second, status: 'needs_video', addedAt: 1790000000001 },
+    },
+  }))
+  const indexToken = 'WorkspaceIndex'
+  await writeFile(join(dir, 'store.json'), JSON.stringify({ index: { token: indexToken }, items: {
+    DouyinMinute: { token: 'DouyinMinute', feishu: { url: minuteUrl, title: '抖音作品', createTime: 1790000000000 } },
+    Meeting: { token: 'Meeting', feishu: { title: '已有会议', createTime: 1790000000001 }, delivery: { docUrl: 'https://my.feishu.cn/docx/Meeting' }, processing: { stage: 'ready' } },
+  } }))
+  const cli = join(dir, 'lark-cli')
+  const updatedIndex = join(dir, 'updated-index.md')
+  const indexMarkdown = [
+    '# 收藏出土 · 索引', '收藏出土索引账本',
+    '| 时间 | 标题 | 时长 | 妙记 | 纪要文档 | 原视频 |',
+    '| 2026-12-05 20:00 | 远端视频 | — | — | [笔记](https://my.feishu.cn/docx/RemoteNote) | [抖音](https://www.douyin.com/video/7666124291923024243) |',
+  ].join('\n')
+  const oldIndex = JSON.stringify({ ok: true, data: { document: {
+    content: indexMarkdown.replace('收藏出土索引账本', '妙记工作台索引账本').replace('RemoteNote', 'LegacyNote'),
+  } } })
+  const listedIndexes = JSON.stringify({ ok: true, data: { files: [
+    { type: 'docx', name: '收藏出土 · 索引', token: 'LegacyIndex', created_time: 1 },
+  ] } })
+  const result = JSON.stringify({ ok: true, data: { document: { content: markdown } } })
+  const indexResult = JSON.stringify({ ok: true, data: { document: { content: indexMarkdown, revision_id: 23 } } })
+  await writeFile(cli, `#!/bin/sh
+if [ "$1 $2 $3" = 'drive files list' ]; then
+  printf '%s\\n' '${listedIndexes}'
+elif [ "$*" = 'docs +fetch --doc LegacyIndex --doc-format markdown --format json' ]; then
+  printf '%s\\n' '${oldIndex}'
+elif [ "$*" = 'docs +fetch --as user --doc ${noteUrl} --doc-format markdown' ]; then
+  printf '%s\\n' '${result}'
+elif [ "$*" = 'docs +fetch --doc ${indexToken} --doc-format markdown --format json' ]; then
+  printf '%s\\n' '${indexResult}'
+elif [ "$1 $2 $3 $4" = 'docs +update --doc ${indexToken}' ]; then
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = '--content' ]; then
+      cp "\${2#@}" '${updatedIndex}' || exit 1
+      break
+    fi
+    shift
+  done
+  printf '%s\\n' '{"ok":true,"data":{"document":{}}}'
+else
+  exit 1
+fi
+`, { mode: 0o700 })
+  let route
+  const context = {
+    get(name) {
+      if (name === 'webServer') return { register(value) { route = value } }
+      if (name === 'connection') return { requestRejection() {} }
+    },
+    effect(start) { disposers.push(start()) },
+    inject(names, start) { if (names.includes('webServer')) start(context) },
+  }
+  const savedHome = process.env.DSH_HOME
+  try {
+    process.env.DSH_HOME = home
+    apply(context, { larkCliPath: cli, douyinEdgePort: 0 })
+  } finally {
+    if (savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = savedHome
+  }
+  async function request(path, body) {
+    const req = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : [])
+    Object.assign(req, { method: body ? 'POST' : 'GET', url: '/unearthed-favorites' + path })
+    let payload
+    await route.handler(req, { writeHead() {}, end(value) { payload = JSON.parse(value) } })
+    return payload
+  }
+  const { items, counts } = await request('/list')
+  assert.deepEqual(items.map((item) => item.title), ['已有会议', first.title])
+  assert.equal(counts.ready, 2)
+  const item = items[1]
+  assert.equal(item.source, 'douyin')
+  const detail = await request('/item?token=' + encodeURIComponent(item.token))
+  assert.equal(detail.item.docUrl, noteUrl)
+  assert.equal(detail.item.url, minuteUrl)
+  assert.equal(detail.item.sourceUrl, first.url)
+  assert.match(detail.markdown, /一句话总结[\s\S]*原文摘录/)
+  assert.equal((await request('/search', { q: first.title })).hits[0]?.token, item.token)
+  assert.equal((await request('/sync/settings', { pollIntervalSec: 45 })).pollIntervalSec, 45)
+  assert.equal((await request('/sync/settings')).pollIntervalSec, 45)
+  assert.equal((await request('/sync/settings', { pollIntervalSec: 0 })).ok, false)
+  assert.equal(JSON.parse(await readFile(join(dir, 'store.json'), 'utf8')).pollIntervalSec, 45)
+  const { setTimeout: pause } = await import('node:timers/promises')
+  let remote = ''
+  for (let attempt = 0; attempt < 70 && !remote; attempt++) {
+    await pause(50)
+    remote = await readFile(updatedIndex, 'utf8').catch((error) => {
+      if (error.code !== 'ENOENT') throw error
+      return ''
+    })
+  }
+  assert.ok(remote.includes(noteUrl))
+  assert.ok(remote.includes(first.url))
+  assert.ok(remote.includes('已有会议'))
+  assert.ok(remote.includes('https://my.feishu.cn/docx/RemoteNote'))
+  assert.ok(!remote.includes(second.url))
+  assert.ok(!remote.includes('LegacyNote'))
+  assert.equal(await readFile(join(legacyDir, 'store.json'), 'utf8'), legacyStore)
+})
+
+test('reads full Douyin IDs from the CLI JSON', () => {
+  const page = parseFavorites('{"ok":true,"data":{"err_no":0,"data":{"Cursor":1790000000000000,"HasMore":false,"Items":[{"ItemInfo":{"BaseInfo":{"Id":7666124291923024241,"ItemTitle":"嗨"}}}]}}}')
+  assert.equal(page.items[0].id, first.id)
+  assert.equal(page.cursor, '1790000000000000')
+})
+
+test('05:20 uses Beijing time and catches up the previous daily slot', () => {
+  assert.equal(scheduledSlot(Date.parse('2026-12-05T21:19:59Z'), '05:20'), Date.parse('2026-12-04T21:20:00Z'))
+  assert.equal(scheduledSlot(Date.parse('2026-12-05T21:20:00Z'), '05:20'), Date.parse('2026-12-05T21:20:00Z'))
+})
+
+function fixture(overrides = {}) {
+  let now = Date.parse('2026-12-05T21:15:00Z')
+  let stored
+  const sent = []
+  const services = {
+    now: () => now,
+    read: () => stored && structuredClone(stored),
+    write: (value) => { stored = structuredClone(value) },
+    favorites: async ({ min }) => ({ items: Number(min) ? [second, second] : [first], cursor: '0', more: false }),
+    resolve: async (query) => query === first.url ? first : null,
+    text: async () => '这里是实际的作品文本',
+    summarize: async () => '## 摘要\n内容',
+    publish: async (record) => {
+      sent.push(record.id)
+      return { token: record.id, url: 'https://example.com/docx/' + record.id }
+    },
+    ...overrides,
+  }
+  return { queue: createDouyinQueue(services), services, sent, advance: (ms) => { now += ms } }
+}
+
+test('custom Douyin schedules persist and polling checks only once after downtime', async () => {
+  let calls = 0
+  const f = fixture({ favorites: async () => { calls++; return { items: [], cursor: '0', more: false } } })
+  await f.queue.enable(true)
+  assert.equal(f.queue.state().mode, 'daily')
+  f.queue.configureSchedule({ mode: 'interval', time: '08:15', intervalMinutes: 1 })
+  f.advance(59_000)
+  await f.queue.tick()
+  assert.equal(calls, 0)
+  f.advance(1_000)
+  await f.queue.tick()
+  assert.equal(calls, 1)
+  f.advance(60_000)
+  await f.queue.tick()
+  assert.equal(calls, 2)
+  f.advance(10 * 60_000)
+  const restarted = createDouyinQueue(f.services)
+  assert.equal(restarted.state().mode, 'interval')
+  assert.equal(restarted.state().intervalMinutes, 1)
+  await restarted.tick()
+  await restarted.tick()
+  assert.equal(calls, 3)
+  restarted.configureSchedule({ mode: 'daily', time: '08:15', intervalMinutes: 1 })
+  assert.equal(restarted.state().time, '08:15')
+  f.advance(2 * 60 * 60_000)
+  await restarted.tick()
+  assert.equal(calls, 3)
+  f.advance(50 * 60_000)
+  await restarted.tick()
+  await restarted.tick()
+  assert.equal(calls, 4)
+  assert.throws(() => restarted.configureSchedule({ mode: 'daily', time: '25:00', intervalMinutes: 1 }), /北京时间/)
+})
+
+test('checks once per daily slot and only processes explicitly selected favorites', async () => {
+  const f = fixture()
+  await f.queue.enable(true)
+  assert.deepEqual(f.queue.state().items, [])
+  f.advance(6 * 60_000)
+  await f.queue.tick()
+  await f.queue.idle()
+  assert.deepEqual(f.sent, [])
+  assert.equal(f.queue.state().items[0].status, 'candidate')
+  await f.queue.check()
+  await f.queue.select([second.id, second.id])
+  await f.queue.idle()
+  await f.queue.select([second.id])
+  assert.deepEqual(f.sent, [second.id])
+  assert.equal(f.queue.state().lastScheduled, Date.parse('2026-12-05T21:20:00Z'))
+})
+
+test('processes an explicitly selected old favorite and reuses its existing note', async () => {
+  const f = fixture()
+  const picked = await f.queue.process('第一个')
+  assert.equal(picked.item.id, first.id)
+  await f.queue.idle()
+  assert.equal((await f.queue.process(first.url)).item.noteUrl, 'https://example.com/docx/' + first.id)
+  assert.deepEqual(f.sent, [first.id])
+})
+
+test('history uses its saved page size and cursor and leaves new favorites on the main page', async () => {
+  const search = []
+  const f = fixture({ favorites: async (options) => {
+    search.push(options)
+    if (options.min !== '0') return { items: [second], cursor: '0', more: false }
+    return options.max === '10'
+      ? { items: [], cursor: '0', more: false }
+      : { items: [first, second], cursor: '10', more: true }
+  } })
+  await f.queue.check()
+  f.advance(60_000)
+  await f.queue.check()
+  assert.deepEqual(await f.queue.loadRecent(12), { ok: true, added: 1, more: true })
+  const restarted = createDouyinQueue(f.services)
+  assert.equal(restarted.state().historyCount, 12)
+  assert.deepEqual(restarted.state().items.map(({ id, source }) => ({ id, source })), [
+    { id: second.id, source: undefined }, { id: first.id, source: 'history' },
+  ])
+  assert.equal((await restarted.loadRecent()).more, false)
+  assert.deepEqual(search.slice(1).map(({ count, max }) => ({ count, hasCursor: max === '10' })), [
+    { count: 12, hasCursor: false }, { count: 12, hasCursor: true },
+  ])
+  await assert.rejects(async () => restarted.loadRecent(31), /1 到 30/)
+  assert.deepEqual(f.sent, [])
+})
+
+test('sends one immutable Feishu list and accepts a quoted multi-selection from its recipient', async () => {
+  const { createDouyinNotifications } = await import('../douyin-notifications.js')
+  const f = fixture({ favorites: async () => ({ items: [first, second], cursor: '0', more: false }) })
+  f.queue.configureNotifications({ dsh: true, feishu: true }, 'ou_owner')
+  await f.queue.check()
+  f.advance(60_000)
+  await f.queue.check()
+  const calls = []
+  let stream
+  const lark = createDouyinNotifications({
+    queue: f.queue, owned: () => true, notify() {},
+    listen(options) { stream = options; return { kill() {} } },
+    async runCli(args) {
+      calls.push(args)
+      return { ok: true, data: { data: { message_id: 'om_sent' + calls.length, chat_id: 'oc_chat' } } }
+    },
+  })
+  await lark.tick()
+  stream.ready()
+  await new Promise(setImmediate)
+  assert.equal(calls.length, 1)
+  assert.match(calls[0][calls[0].indexOf('--text') + 1], /1\. .*\n.*\n\n2\. /)
+  assert.deepEqual(f.sent, [])
+  const event = { chat_type: 'p2p', chat_id: 'oc_chat', sender_type: 'user', sender_id: 'ou_owner',
+    reply_to: 'om_sent1', message_type: 'text', message_id: 'om_selection', content: '整理 ２、1' }
+  stream.receive({ ...event, sender_id: 'ou_other' })
+  stream.receive({ ...event, reply_to: 'om_other' })
+  await new Promise(setImmediate)
+  assert.deepEqual(f.sent, [])
+  await f.queue.select([first.id])
+  stream.receive(event)
+  stream.receive(event)
+  await new Promise(setImmediate)
+  await f.queue.idle()
+  await lark.tick()
+  assert.deepEqual(f.sent, [first.id, second.id])
+  assert.equal(calls.filter((args) => args.includes('+messages-send')).length, 1)
+  const replies = calls.filter((args) => args.includes('+messages-reply'))
+  assert.equal(replies.length, 3)
+  assert.ok(replies.every((args) => args.includes('om_sent1')))
+  lark.close()
+})
+
+test('after transcribing starts, a restarted queue reads the existing minute', async () => {
+  const uploads = []
+  let transcript = ''
+  const f = fixture({
+    text: async () => '',
+    download: async () => ({ file: 'video.mp4' }),
+    upload: async () => { uploads.push('file'); return 'file' },
+    submit: async () => { uploads.push('minute'); return { token: 'minute', url: 'https://example.com/minutes/minute' } },
+    transcript: async () => transcript,
+  })
+  await f.queue.process(first.url)
+  await f.queue.idle()
+  assert.equal(f.queue.state().items[0].status, 'transcribing')
+  f.advance(6 * 60_000)
+  transcript = '发言人 00:00:03.000\n原文内容'
+  const restored = createDouyinQueue(f.services)
+  await restored.tick()
+  await restored.idle()
+  assert.deepEqual(uploads, ['file', 'minute'])
+  assert.equal(restored.state().items[0].status, 'ready')
+})
+
+test('an unconfirmed Feishu write is never resent automatically', async () => {
+  let calls = 0
+  const f = fixture({ publish: async () => { calls++; throw new Error('timeout') } })
+  await f.queue.process(first.url)
+  await f.queue.idle()
+  const restarted = createDouyinQueue(f.services)
+  await restarted.tick()
+  assert.equal((await restarted.process(first.url)).item.status, 'confirm')
+  assert.equal(calls, 1)
+})
+
+test('matches ambiguous titles without enqueuing either result', async () => {
+  const f = fixture({ favorites: async () => ({ items: [first, second], cursor: '0', more: false }) })
+  assert.equal((await f.queue.process('视频')).candidates.length, 2)
+  assert.deepEqual(f.queue.state().items, [])
+})
+
+test('retains the original cursor when a page fails and continues after a manual retry', async () => {
+  let fail = true
+  const bounds = []
+  const f = fixture({
+    favorites: async ({ min, max }) => {
+      bounds.push(min)
+      if (bounds.length === 2 && fail) throw new Error('offline')
+      return { items: [second], cursor: String(BigInt(max) - 1n), more: fail }
+    },
+  })
+  await f.queue.enable(true)
+  f.advance(6 * 60_000)
+  const prior = f.queue.state().lastCheck
+  await assert.rejects(f.queue.check(), /offline/)
+  assert.equal(f.queue.state().lastCheck, prior)
+  await f.queue.idle()
+  fail = false
+  await f.queue.check()
+  await f.queue.idle()
+  assert.equal(bounds[0], bounds[2])
+  assert.deepEqual(f.sent, [])
+  assert.deepEqual(f.queue.state().items.map(({ id, status }) => ({ id, status })), [{ id: second.id, status: 'candidate' }])
+})
+
+test('continues from a verified existing note after an uncertain write', async () => {
+  let writes = 0
+  const f = fixture({
+    publish: async () => { writes++; throw new Error('timeout') },
+    verifyExisting: async () => ({ noteUrl: 'https://example.com/docx/ready' }),
+  })
+  await f.queue.process(first.url)
+  await f.queue.idle()
+  const outcome = await f.queue.reconcile(first.id, { existing: 'https://example.com/docx/ready' })
+  assert.equal(outcome.item.status, 'ready')
+  assert.equal(writes, 1)
+})
+
+test('DSH Agent tools call the same queue and return its actual results', async () => {
+  const { mountDouyinTools } = await import('../douyin-host.js')
+  const f = fixture()
+  const tools = new Map()
+  const toolService = {
+    register(definition) {
+      tools.set(definition.name, definition)
+      return () => tools.delete(definition.name)
+    },
+  }
+  let dispose
+  mountDouyinTools({
+    inject(names, mount) {
+      assert.deepEqual(names, ['tools'])
+      mount({ get: () => toolService, effect: (callback) => { dispose = callback() } })
+    },
+  }, () => ({
+    queue: f.queue,
+    attachTracks: async (input) => ({ ok: true, id: input.id }),
+  }))
+  const attach = tools.get('unearthed_favorites_attach_douyin_tracks')
+  assert.deepEqual(await attach.execute({ id: first.id }), { ok: true, id: first.id })
+  assert.equal((await tools.get('unearthed_favorites_check_douyin').execute({})).baseline, true)
+  const process = tools.get('unearthed_favorites_process_douyin')
+  await process.execute({ query: '最新收藏' })
+  await f.queue.idle()
+  const result = await process.execute({ query: first.url })
+  assert.equal(JSON.parse(process.output.render({}, result)[0].text).item.noteUrl, 'https://example.com/docx/' + first.id)
+  dispose()
+  assert.equal(tools.size, 0)
+})
+
+test('Lark CLI minute-level retryable failures keep submitted videos in the transcription queue', async (t) => {
+  const { createDouyinHost } = await import('../douyin-host.js')
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'douyin-transcript-test-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const cli = join(dir, 'douyin-cli')
+  await writeFile(cli, '#!/bin/sh\nprintf \'%s\\n\' \'{"ok":true,"data":{"open_id":"test","logged_in":true}}\'\n', { mode: 0o700 })
+  await writeFile(join(dir, 'douyin.json'), JSON.stringify({
+    enabled: false, since: 0, lastScheduled: 0,
+    items: { [first.id]: { ...first, status: 'transcribing', fileToken: 'uploaded-file', minuteToken: 'minute' } },
+  }))
+  const host = createDouyinHost({
+    dataDir: dir,
+    workDir: dir,
+    settings: { douyinCliPath: cli },
+    notify() {},
+    runCli: async (args) => {
+      assert.deepEqual(args.slice(0, 2), ['minutes', '+detail'])
+      return {
+        ok: false,
+        error: { message: 'Command failed: minutes +detail' },
+        raw: JSON.stringify({
+          ok: false,
+          identity: 'user',
+          data: { minutes: [{ minute_token: 'minute', retryable: true, error: 'minute artifacts are still being generated' }] },
+        }),
+      }
+    },
+  })
+  await host.queue.tick()
+  await host.queue.idle()
+  assert.equal(host.queue.state().items[0].status, 'transcribing')
+  assert.equal(host.queue.state().items[0].error, undefined)
+})
+
+test('cleans finished video caches on startup and keeps unfinished tasks and other files', async (t) => {
+  const { createDouyinHost } = await import('../douyin-host.js')
+  const { mkdir, mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'douyin-cache-test-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const mediaDir = join(dir, 'douyin-media')
+  const completedDir = join(mediaDir, first.id)
+  const completedFile = join(completedDir, first.title + '.mp4')
+  const unrelatedFile = join(dir, 'outside.mp4')
+  await mkdir(completedDir, { recursive: true })
+  await writeFile(completedFile, 'staged')
+  await writeFile(unrelatedFile, 'keep')
+  const store = join(dir, 'douyin.json')
+  const noteUrl = 'https://example.com/docx/completed'
+  await writeFile(store, JSON.stringify({
+    enabled: false,
+    items: {
+      [first.id]: { ...first, status: 'ready', file: completedFile, text: '逐字稿', noteMd: '草稿', noteUrl, minuteToken: 'minute' },
+      [second.id]: { ...second, status: 'confirm', pendingWrite: 'publishing', file: unrelatedFile, text: '保留' },
+      3: { id: '3', status: 'ready', noteUrl, file: unrelatedFile },
+    },
+  }))
+  const host = createDouyinHost({ dataDir: dir, workDir: dir, settings: {} })
+  await host.queue.tick()
+  await host.queue.idle()
+
+  await assert.rejects(readFile(completedFile), { code: 'ENOENT' })
+  assert.equal(await readFile(unrelatedFile, 'utf8'), 'keep')
+  const { items } = JSON.parse(await readFile(store, 'utf8'))
+  assert.equal(items[first.id].noteUrl, noteUrl)
+  assert.equal(items[first.id].minuteToken, 'minute')
+  assert.equal(items[first.id].file, undefined)
+  assert.equal(items[first.id].text, undefined)
+  assert.equal(items[first.id].noteMd, undefined)
+  assert.equal(items[second.id].file, unrelatedFile)
+  assert.equal(items[second.id].text, '保留')
+})
+
+test('removes a video only after its note is saved and retries a failed cleanup', async () => {
+  const f = fixture({
+    text: async () => '',
+    download: async () => ({ file: '/staged.mp4' }),
+    upload: async () => 'uploaded',
+    submit: async () => ({ token: 'minute', url: 'https://example.com/minutes/minute' }),
+    transcript: async () => '逐字稿',
+  })
+  let removals = 0
+  f.services.removeLocalVideo = async (record) => {
+    const saved = f.services.read().items[record.id]
+    assert.equal(saved.status, 'ready')
+    assert.equal(saved.noteUrl, 'https://example.com/docx/' + first.id)
+    if (++removals === 1) throw new Error('file is busy')
+  }
+  await f.queue.process(first.url)
+  await f.queue.idle()
+  assert.equal(removals, 1)
+  assert.equal(f.services.read().items[first.id].file, '/staged.mp4')
+
+  await f.queue.tick()
+  await f.queue.idle()
+  assert.equal(removals, 2)
+  assert.deepEqual(f.sent, [first.id])
+  assert.equal(f.services.read().items[first.id].file, undefined)
+})
+
+test('shows why the public share page could not supply a video', async (t) => {
+  const { downloadDouyinVideo } = await import('../douyin-media.js')
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    '<script>window._ROUTER_DATA={"loaderData":{"video_(id)/page":{"itemId":"7666124291923024241"}}}</script>',
+  ))
+  const f = fixture({
+    text: async () => '',
+    download: (record) => downloadDouyinVideo(record),
+  })
+  await f.queue.process(first.url)
+  await f.queue.idle()
+  const [item] = f.queue.state().items
+  assert.equal(item.status, 'needs_video')
+  assert.match(item.error, /公开分享页未提供可下载的视频/)
+  assert.match(item.error, /补充 MP4/)
+  assert.deepEqual(f.sent, [])
+})
+
+test('checks both browser tracks before contacting any media host', async (t) => {
+  const { importDouyinTracks } = await import('../douyin-media.js')
+  const fetchMock = t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected fetch') })
+  await assert.rejects(importDouyinTracks(first, {
+    videoUrl: 'https://media.douyinvod.com/demo/media-video-avc1/',
+    audioUrl: 'https://douyinvod.com.example.org/demo/media-audio-und-mp4a/',
+    duration: 168,
+  }, {}), /抖音/)
+  assert.equal(fetchMock.mock.callCount(), 0)
+})
