@@ -23,30 +23,48 @@ export function parseDouyinJson(raw) {
 const validId = (id) => /^[1-9]\d{0,23}$/.test(String(id))
 const canonicalUrl = (id, type = 'video') => `https://www.douyin.com/${type}/${id}`
 
+const untitled = '暂无标题'
+const originalTitle = (record) => record.title === '抖音作品' ? '' : record.title
+const displayTitle = (record) => record.customTitle || originalTitle(record) || record.autoTitle
+
 export function parseFavorites(raw) {
   const result = parseDouyinJson(raw)
   const page = result.data?.data
-  if (!result.ok || result.data?.err_no !== 0 || !Array.isArray(page?.Items)) throw new Error('读取抖音收藏失败，请检查抖音 CLI 登录状态')
-  const items = page.Items.flatMap((row) => {
+  const rows = Array.isArray(page?.Items) ? page.Items : null
+  const listedIds = Array.isArray(page?.ItemIds) ? page.ItemIds : null
+  if (!result.ok || result.data?.err_no !== 0 || (!rows && !listedIds)) throw new Error('读取抖音收藏失败，请检查抖音 CLI 登录状态')
+  const details = new Map()
+  for (const row of rows ?? []) {
     const item = row?.ItemInfo
     const base = item?.BaseInfo
-    const id = String(base?.Id ?? base?.GroupId ?? '')
-    if (!validId(id)) return []
+    const id = String(validId(base?.Id) ? base.Id : base?.GroupId ?? '')
+    if (!validId(id)) continue
     const type = Array.isArray(item.Images) && item.Images.length ? 'note' : 'video'
-    return [{
+    const work = {
       id, type, title: String(base.ItemTitle || base.Desc || base.Caption || '').trim().slice(0, 240),
       url: canonicalUrl(id, type),
       text: item.high_quality_text || item.HighQualityText || '',
-    }]
-  })
+    }
+    details.set(id, work)
+    if (validId(base.GroupId)) details.set(String(base.GroupId), work)
+  }
+  const works = new Map()
+  for (const value of listedIds ?? []) {
+    const id = String(value)
+    if (!validId(id)) continue
+    const work = details.get(id) ?? { id, type: 'unknown', title: '', url: canonicalUrl(id), text: '' }
+    works.set(work.id, work)
+  }
+  for (const work of details.values()) works.set(work.id, work)
   const cursor = String(page.Cursor ?? '0')
   if (!/^\d+$/.test(cursor) || typeof page.HasMore !== 'boolean') throw new Error('抖音收藏分页格式不匹配')
-  return { items, cursor, more: page.HasMore }
+  return { items: [...works.values()], cursor, more: page.HasMore }
 }
 
 function publicItem(record) {
-  const { id, title, url, status, error, noteUrl, minuteUrl, addedAt, source } = record
-  return { id, title, url, status, error, minuteUrl, addedAt, source,
+  const { id, url, status, error, noteUrl, minuteUrl, addedAt, source } = record
+  const title = displayTitle(record)
+  return { id, title: title || untitled, untitled: !title, url, status, error, minuteUrl, addedAt, source,
     ...(status === 'ready' ? { noteUrl, transcriptUrl: record.transcriptDocUrl, modelInfo: record.modelInfo } : {}),
     pendingWrite: status === 'confirm' ? record.pendingWrite : undefined }
 }
@@ -113,10 +131,16 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
   }
 
   function enqueue(source, { status = 'queued', notifyFeishu = false, history = false } = {}) {
-    if (data.items[source.id]) return false
     assertOpen()
     const { id, title, url, type, text } = source
-    data.items[id] = { id, title: title || '抖音作品', url, type, text, status, addedAt: services.now(), notifyFeishu,
+    const existing = data.items[id]
+    if (existing) {
+      if (title && !originalTitle(existing) && ['candidate', 'ignored'].includes(existing.status)) {
+        update(existing, { title, url, type, text: existing.text || text })
+      }
+      return false
+    }
+    data.items[id] = { id, title, url, type, text, status, addedAt: services.now(), notifyFeishu,
       ...(history ? { source: 'history' } : {}) }
     save()
     return true
@@ -255,9 +279,17 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
       if (!record.noteMd && !record.noteDraft) {
         update(record, { status: 'summarizing' })
         const draft = await services.summarize(record)
-        update(record, typeof draft === 'string' ? { noteMd: draft } : {
-          noteDraft: draft, modelInfo: draft.modelInfo, generatedAt: new Date(services.now()).toISOString(),
-        })
+        if (typeof draft === 'string') update(record, { noteMd: draft })
+        else {
+          const titleSuggestion = draft.title || undefined
+          const autoTitle = data.autoGenerateTitle && !record.customTitle && !originalTitle(record)
+            ? titleSuggestion : record.autoTitle
+          update(record, { noteDraft: draft, modelInfo: draft.modelInfo, generatedAt: new Date(services.now()).toISOString(),
+            titleSuggestion, autoTitle })
+        }
+      }
+      if (!record.deliveryTitle && !record.noteToken && !record.transcriptDocToken) {
+        update(record, { deliveryTitle: displayTitle(record) || untitled })
       }
       if (record.noteDraft && !record.transcriptDocToken) {
         await writeStep(record, 'publishing', () => services.publishTranscript(record), ({ token, url }) => ({
@@ -326,7 +358,8 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
           break
         }
         for (const item of items) {
-          if (item.title.toLowerCase().includes(term.toLowerCase())) matches.set(item.id, item)
+          const title = displayTitle(data.items[item.id] ?? item) || ''
+          if (title.toLowerCase().includes(term.toLowerCase())) matches.set(item.id, { ...item, title })
         }
         if (matches.size > 10) break
       }
@@ -373,13 +406,14 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
     return { ok: true }
   }
 
-  async function loadRecent(count = data.historyCount ?? 30) {
+  async function loadRecent(count = data.historyCount ?? 30, { restart = false } = {}) {
     if (!Number.isInteger(count) || count < 1 || count > 30) throw new Error('每次加载数量需为 1 到 30 条')
     if (loadingRecent) return loadingRecent
     loadingRecent = (async () => {
       await verifyAccount()
-      if (data.historyCursor === '0') return { ok: true, added: 0, more: false }
-      const max = data.historyCursor ?? String(services.now() * 1000)
+      if (!restart && data.historyCursor === '0') return { ok: true, added: 0, more: false }
+      const newest = String(services.now() * 1000)
+      const max = restart ? String(data.since || newest) : data.historyCursor ?? newest
       const page = await services.favorites({ min: '0', max, count })
       assertOpen()
       if (page.more && BigInt(page.cursor) >= BigInt(max)) throw new Error('抖音收藏分页未前进，请稍后重试')
@@ -393,6 +427,34 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
       return { ok: true, added, more: page.more }
     })().finally(() => { loadingRecent = null })
     return loadingRecent
+  }
+
+  function configureTitles(enabled) {
+    if (typeof enabled !== 'boolean') throw new Error('请选择是否自动生成标题')
+    assertOpen()
+    data.autoGenerateTitle = enabled
+    save()
+    return state()
+  }
+
+  function rename(id, title) {
+    const [record] = selectedRecords([id])
+    const customTitle = typeof title === 'string' ? title.trim() : ''
+    if (!customTitle || customTitle.length > 240 || /[\r\n]/.test(customTitle)) throw new Error('请输入 1 到 240 字的单行标题')
+    update(record, { customTitle })
+    return publicItem(record)
+  }
+
+  async function suggestTitle(id) {
+    const [record] = selectedRecords([id])
+    if (record.titleSuggestion || record.noteDraft?.title) return record.titleSuggestion || record.noteDraft.title
+    await verifyAccount()
+    const text = record.text || await services.text(record)
+    assertOpen()
+    if (!text?.trim()) throw new Error('暂时没有可用的作品文本。可以手动填写，或在整理得到逐字稿后再生成。')
+    const title = await services.generateTitle(text)
+    assertOpen()
+    return title
   }
 
   function notificationState() {
@@ -463,8 +525,10 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
       enabled: Boolean(data.enabled), ...schedule, lastCheck: Math.floor((data.since ?? 0) / 1000), lastScheduled: data.lastScheduled,
       error: clockError?.message ?? '', authError: clockError?.douyinAuthRequired === true,
       channels: channels(),
+      autoGenerateTitle: data.autoGenerateTitle === true,
       historyCount: data.historyCount ?? 30,
       moreHistory: data.historyCursor !== '0',
+      historyStarted: Boolean(data.historyCursor),
       items: Object.values(data.items).sort((a, b) => b.addedAt - a.addedAt).map(publicItem),
     }
   }
@@ -496,7 +560,7 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
   }
 
   return {
-    state, enable, configureSchedule, check, tick, process, select, setIgnored, loadRecent,
+    state, enable, configureSchedule, check, tick, process, select, setIgnored, loadRecent, configureTitles, rename, suggestTitle,
     notificationState, configureNotifications, saveBatch, item: (id) => data.items[id] && publicItem(data.items[id]),
     attach, reconcile, nextEdgeTask, edgeState, failEdgeTask,
     minuteTokens: () => new Set(Object.values(data.items).map((item) => item.minuteToken).filter(Boolean)),

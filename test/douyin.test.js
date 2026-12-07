@@ -139,6 +139,12 @@ fi
   const reset = await request('/model/settings', {})
   assert.equal(reset.effective.reasoningEffort, 'low')
   assert.equal((await request('/item?token=' + encodeURIComponent(item.token))).modelInfo.model, 'previous-model')
+  assert.equal((await request('/douyin/state')).autoGenerateTitle, false)
+  assert.deepEqual(await request('/douyin/title-settings', { autoGenerateTitle: true }), { ok: true, autoGenerateTitle: true })
+  assert.equal((await request('/douyin/rename', { id: second.id, title: '手动标题' })).item.title, '手动标题')
+  const savedDouyin = JSON.parse(await readFile(join(dir, 'douyin.json'), 'utf8'))
+  assert.equal(savedDouyin.autoGenerateTitle, true)
+  assert.equal(savedDouyin.items[second.id].customTitle, '手动标题')
   const { setTimeout: pause } = await import('node:timers/promises')
   let remote = ''
   for (let attempt = 0; attempt < 70 && !remote; attempt++) {
@@ -161,6 +167,13 @@ test('reads full Douyin IDs from the CLI JSON', () => {
   const page = parseFavorites('{"ok":true,"data":{"err_no":0,"data":{"Cursor":1790000000000000,"HasMore":false,"Items":[{"ItemInfo":{"BaseInfo":{"Id":7666124291923024241,"ItemTitle":"嗨"}}}]}}}')
   assert.equal(page.items[0].id, first.id)
   assert.equal(page.cursor, '1790000000000000')
+})
+
+test('keeps IDs without details and skips duplicate IDs across the response lists', () => {
+  const page = parseFavorites('{"ok":true,"data":{"err_no":0,"data":{"HasMore":false,"ItemIds":[7666124291923024241,7666124291923024242,7666124291923024242],"Items":[{"ItemInfo":{"BaseInfo":{"Id":7666124291923024241,"ItemTitle":"嗨"}}}]}}}')
+  assert.deepEqual(page.items.map((item) => [item.id, item.title, item.type]), [
+    [first.id, '嗨', 'video'], [second.id, '', 'unknown'],
+  ])
 })
 
 test('05:20 uses Beijing time and catches up the previous daily slot', () => {
@@ -188,6 +201,57 @@ function fixture(overrides = {}) {
   }
   return { queue: createDouyinQueue(services), services, sent, advance: (ms) => { now += ms } }
 }
+
+test('can restart exhausted history without duplicating or changing existing selections', async () => {
+  const f = fixture({
+    read: () => ({ items: { [first.id]: { ...first, status: 'ignored' } }, historyCursor: '0' }),
+    favorites: async () => ({ items: [first, { ...second, title: '', type: 'unknown' }], more: false, cursor: '0' }),
+  })
+  assert.equal((await f.queue.loadRecent(30, { restart: true })).added, 1)
+  assert.equal(f.queue.item(first.id).status, 'ignored')
+  assert.equal(f.queue.item(second.id).title, '暂无标题')
+  assert.equal(f.queue.item(second.id).source, 'history')
+})
+
+test('reuses the note title for missing titles when enabled and keeps user edits', async () => {
+  const titles = []
+  const f = fixture({
+    favorites: async () => ({ items: [{ ...first, title: '' }, { ...second, title: '' }], more: false, cursor: '0' }),
+    summarize: async () => ({ title: '源文生成的主题' }),
+    publishTranscript: async () => ({ token: 'Transcript', url: 'https://example.com/docx/Transcript' }),
+    linkTranscript: async () => {},
+    publish: async (record) => {
+      titles.push(record.deliveryTitle)
+      return { token: record.id, url: 'https://example.com/docx/' + record.id }
+    },
+  })
+  await f.queue.loadRecent()
+  assert.equal(f.queue.state().autoGenerateTitle, false)
+  f.queue.configureTitles(true)
+  const reloaded = createDouyinQueue(f.services)
+  assert.equal(reloaded.state().autoGenerateTitle, true)
+  reloaded.rename(first.id, '我填写的标题')
+  await reloaded.select([first.id, second.id])
+  await reloaded.idle()
+  assert.deepEqual(titles, ['我填写的标题', '源文生成的主题'])
+  assert.equal(reloaded.item(first.id).title, '我填写的标题')
+  assert.equal(reloaded.item(second.id).title, '源文生成的主题')
+})
+
+test('generates a suggestion from available text without applying it or starting a note', async () => {
+  const f = fixture({
+    favorites: async () => ({ items: [{ ...first, title: '' }], more: false, cursor: '0' }),
+    generateTitle: async (source) => {
+      assert.equal(source, '这里是实际的作品文本')
+      return '建议标题'
+    },
+  })
+  await f.queue.loadRecent()
+  assert.equal(await f.queue.suggestTitle(first.id), '建议标题')
+  assert.equal(f.queue.item(first.id).title, '暂无标题')
+  assert.equal(f.queue.item(first.id).status, 'candidate')
+  assert.deepEqual(f.sent, [])
+})
 
 test('recovers the document pair after Feishu created the transcript with an unknown result', async () => {
   const writes = []

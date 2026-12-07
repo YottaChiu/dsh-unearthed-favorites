@@ -2832,7 +2832,7 @@ export function apply(ctx, config = {}) {
             return sendJson(res, 200, { ok: true, pairing: bridge.pair() })
           }
           if (req.method === 'POST' && ['check', 'process', 'enable', 'schedule', 'video', 'reconcile',
-            'select', 'ignore', 'restore', 'recent', 'channels'].includes(action)) {
+            'select', 'ignore', 'restore', 'recent', 'channels', 'title-settings', 'rename', 'suggest-title'].includes(action)) {
             const host = videoWriter()
             if (action === 'check') return sendJson(res, 200, await host.queue.check())
             if (action === 'video') {
@@ -2841,7 +2841,13 @@ export function apply(ctx, config = {}) {
               return sendJson(res, 200, await host.attach(url.searchParams.get('id'), req))
             }
             const body = await readBody(req)
-            if (action === 'recent') return sendJson(res, 200, await host.queue.loadRecent(body.count))
+            if (action === 'recent') return sendJson(res, 200, await host.queue.loadRecent(body.count, { restart: body.restart === true }))
+            if (action === 'title-settings') {
+              const state = host.queue.configureTitles(body.autoGenerateTitle)
+              return sendJson(res, 200, { ok: true, autoGenerateTitle: state.autoGenerateTitle })
+            }
+            if (action === 'rename') return sendJson(res, 200, { ok: true, item: host.queue.rename(body.id, body.title) })
+            if (action === 'suggest-title') return sendJson(res, 200, { ok: true, title: await host.queue.suggestTitle(body.id) })
             if (action === 'select') return sendJson(res, 200, await host.queue.select(body.ids))
             if (action === 'ignore' || action === 'restore') {
               return sendJson(res, 200, host.queue.setIgnored(body.ids, action === 'ignore'))

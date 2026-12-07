@@ -520,6 +520,7 @@ window.__ModuleLoader__.load({
 }
 .lm-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
   padding: 2px;
@@ -528,8 +529,7 @@ window.__ModuleLoader__.load({
   min-width: 0;
 }
 .lm-tab {
-  flex: 1;
-  min-width: 0;
+  flex: 1 0 auto;
   height: 26px;
   padding: 0 2px;
   display: inline-flex; align-items: center; justify-content: center;
@@ -1103,8 +1103,6 @@ window.__ModuleLoader__.load({
   .lm-search, .lm-search.is-wide { order: 5; flex: 1 1 100%; width: 100%; min-width: 0; }
   .lm-search .lm-kbd { display: none; }
   .lm-list-head { padding: 10px 10px 7px; }
-  .lm-tabs { overflow-x: auto; scrollbar-width: none; }
-  .lm-tabs::-webkit-scrollbar { display: none; }
   .lm-tab { padding: 0 7px; }
   .lm-tool-meta { display: none; }
   .lm-btn-quiet .lm-btn-label { display: none; }
@@ -1140,7 +1138,6 @@ window.__ModuleLoader__.load({
   .lm-brand-title { font-size: 14px; }
   .lm-btn { padding: 0 7px; }
   .lm-tab { gap: 3px; padding: 0 5px; }
-  .lm-tab-count { display: none; }
   .lm-detail-head { padding: 12px 13px 10px; }
   .lm-detail-scroll { padding: 0 13px; }
   .lm-detail-inner { padding: 13px 0 36px; }
@@ -2657,6 +2654,7 @@ window.__ModuleLoader__.load({
       const [selectedIds, setSelectedIds] = useState([])
       const [showIgnored, setShowIgnored] = useState(false)
       const [historyCount, setHistoryCount] = useState(null)
+      const [editingTitle, setEditingTitle] = useState(null)
       const [version, refresh] = useState(0)
       const [authStatus, setAuthStatus] = useState('')
       const refreshStatus = useCallback(() => refresh((value) => value + 1), [])
@@ -2705,6 +2703,18 @@ window.__ModuleLoader__.load({
           if (action === 'check') setStatus(result.baseline ? '已记录检查起点。之前收藏的视频可在「旧收藏」查看。' : `新增 ${result.added} 条待选视频。`)
           if (action === 'recent') setStatus(result.more ? `已加入 ${result.added} 条旧收藏。` : `已加入 ${result.added} 条旧收藏，已到列表末尾。`)
           if (action === 'ignore') setSelectedIds((ids) => ids.filter((id) => !body.ids.includes(id)))
+          if (action === 'title-settings') {
+            setState((previous) => ({ ...previous, autoGenerateTitle: result.autoGenerateTitle }))
+            setStatus('已保存标题设置')
+          }
+          if (action === 'suggest-title') {
+            setEditingTitle((previous) => previous?.id === body.id ? { ...previous, value: result.title } : previous)
+          }
+          if (action === 'rename') {
+            setEditingTitle(null)
+            setState((previous) => ({ ...previous, items: previous.items.map((item) => item.id === body.id ? result.item : item) }))
+            setStatus('已保存标题')
+          }
           if (action === 'channels') {
             setState((previous) => ({ ...previous, channels: result.channels }))
             setStatus('提醒渠道已保存')
@@ -2801,6 +2811,10 @@ window.__ModuleLoader__.load({
                 key: `${state.mode}/${state.time}/${state.intervalMinutes}`, schedule: state, busy,
                 onSave: (schedule) => request('schedule', schedule),
               }) : null),
+            h('label', null, h('input', {
+              type: 'checkbox', checked: Boolean(state?.autoGenerateTitle), disabled: busy || !state,
+              onChange: (event) => request('title-settings', { autoGenerateTitle: event.target.checked }),
+            }), '整理时为无标题作品自动生成标题'),
             state ? h('div', { className: 'lm-douyin-actions', role: 'group', 'aria-label': '提醒渠道' },
               h('span', null, '提醒渠道'),
               [['dsh', 'DSH'], ['feishu', '飞书私聊']].map(([channel, label]) => h('label', { key: channel },
@@ -2856,11 +2870,12 @@ window.__ModuleLoader__.load({
         }, h('label', { className: 'lm-schedule-field' }, '每次加载',
           h('input', {
             type: 'number', min: 1, max: 30, step: 1, required: true,
-            value: count, disabled: busy || !state?.moreHistory, 'aria-label': '每次加载数量',
+            value: count, disabled: busy || !state, 'aria-label': '每次加载数量',
             onChange: (event) => setHistoryCount(event.target.value),
           }), '条'),
         h('button', { type: 'submit', className: 'lm-btn lm-btn-primary', disabled: busy || !state?.moreHistory },
-          state?.moreHistory === false ? '已加载到末尾' : items.length ? '继续加载' : '加载旧收藏'),
+          state?.moreHistory === false ? '已加载到末尾' : state?.historyStarted ? '继续加载' : '加载旧收藏'),
+        state?.historyStarted ? button('从头补查', () => request('recent', { count: Number(count), restart: true })) : null,
         h('span', { className: 'lm-douyin-status' }, `已加载 ${items.length} 条`))
           : h(React.Fragment, null,
         h('form', {
@@ -2897,9 +2912,23 @@ window.__ModuleLoader__.load({
           }) : null,
           h('div', { className: 'lm-douyin-row-text' },
             h('a', { href: item.url, target: '_blank', rel: 'noreferrer' }, item.title),
+            item.untitled ? h('span', { className: 'lm-douyin-status' }, item.id) : null,
             h('div', null, h('span', { className: 'lm-pill',
               'data-tone': item.status === 'ready' ? 'ok' : item.status === 'candidate' ? 'warn' : item.status === 'failed' ? 'err' : 'muted' },
             DOUYIN_STATUS[item.status]), item.error ? h('span', { className: 'lm-douyin-status' }, ` · ${item.error}`) : null)),
+          editingTitle?.id === item.id ? h('form', {
+            className: 'lm-douyin-form',
+            onSubmit: (event) => {
+              event.preventDefault()
+              if (editingTitle.value.trim()) request('rename', { id: item.id, title: editingTitle.value })
+            },
+          }, h('input', {
+            autoFocus: true, value: editingTitle.value, maxLength: 240, disabled: busy, 'aria-label': '作品标题',
+            onChange: (event) => setEditingTitle({ id: item.id, value: event.target.value }),
+          }), h('button', { type: 'submit', className: 'lm-btn', disabled: busy || !editingTitle.value.trim() }, '保存标题'),
+          button('智能生成标题', () => request('suggest-title', { id: item.id })),
+          button('取消', () => setEditingTitle(null)))
+            : button('修改标题', () => setEditingTitle({ id: item.id, value: item.untitled ? '' : item.title })),
           item.status === 'candidate' ? button('整理', () => submitSelection([item.id])) : null,
           item.status === 'candidate' ? button('忽略', () => request('ignore', { ids: [item.id] })) : null,
           item.status === 'ignored' ? button('恢复待选', () => request('restore', { ids: [item.id] })) : null,

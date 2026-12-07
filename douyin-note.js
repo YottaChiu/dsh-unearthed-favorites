@@ -301,7 +301,7 @@ export function generationTimeLabel(generatedAt) {
 }
 
 export function noteDocumentTitle(record, kind) {
-  return `${record.title} · ${kind} · ${sourceDate(record).slice(0, 10)}`
+  return `${record.deliveryTitle || record.title} · ${kind} · ${sourceDate(record).slice(0, 10)}`
 }
 
 const transcriptHeader = ({ speaker, time }) => [speaker, time].filter(Boolean).join(' ')
