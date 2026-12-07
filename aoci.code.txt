@@ -7,7 +7,7 @@ AGENTS.md[SC6S]: F:仓库 Agent 规则：AOCI 认知层的使用契约、Overvie
 CHANGELOG.md[SV4T]: F:按版本归档功能变更、兼容声明和迁移说明，明确包含上游项目的历史记录 | R:code:package.json,code:docs/index.html | A:在介绍页的更新日志链接中供使用者查阅 | S:-
 DEVELOPMENT.md[SG5T]: F:记录本地开发、测试、打包、数据位置、面板接口和双文档恢复，说明纪要模型设置及旧配置兼容方式 | R:code:package.json,code:index.js,code:douyin.js,code:douyin-host.js,code:docs/README.md | A:开发和维护参考 | S:运行时文件须列入发包白名单。飞书索引名称和标识独立；创建结果不明时须按当前步骤核对，回链完成后任务才结束。
 LICENSE[SV6T]: F:为收藏出土原创贡献提供 MIT 许可条款并说明上游材料的权利归属 | R:code:README.md,code:package.json | A:源码仓库及 npm 分发包的许可正文 | S:MIT 授权范围限于收藏出土原创贡献，沿用的妙记工作台内容仍受上游权利人约束。
-README.md[SU7T]: F:说明收藏出土的安装、抖音扫码与收藏整理、会议纪要与文字记录、模型设置、笔记移出和恢复 | R:code:package.json,code:client.js,code:index.js,code:douyin-host.js,code:edge-extension/popup.html,code:LICENSE | A:公开项目说明和安装指南 | S:抖音 CLI 安装在运行 DSH 的设备上。首次检查只记新增收藏的起点，旧收藏单独加载；飞书私聊选择须引用原清单。重生成复用匹配的文字记录。共享设备需升级后同步移出状态。
+README.md[SU7T]: F:引导 DSH 桌面用户按 npm 包名安装收藏出土，说明飞书授权、抖音收藏、纪要与文字记录、模型选择及笔记移出和恢复 | R:code:package.json,code:client.js,code:index.js,code:douyin-host.js,code:edge-extension/popup.html,code:LICENSE | A:公开项目说明和安装指南 | S:桌面配置须先初始化，执行安装命令前退出 DSH。CLI 装在运行 DSH 的设备上，抖音扫码用于读取收藏。首次检查只记新增起点，旧收藏单独加载。飞书私聊选择须引用原清单。共享设备需升级后同步移出状态。
 client.js[EU9L]: F:注册收藏出土侧栏与面板，提供纪要与视频笔记详情、移出、撤销和恢复、待办与原文跳转、抖音扫码及收藏批选、模型设置和写入核对 | R:code:index.js,code:package.json | A:DSH 客户端 slots 和 /unearthed-favorites HTTP 接口 | S:收藏队列与旧收藏共享扫码入口，旧 Host 回退到终端。弹窗按服务端间隔串行确认。SSE 失败回退轮询；批选限当前视图。移出成功后才提供撤销，活跃搜索结果排除已移出记录。模型设置使用原生模态层；飞书创建结果未知时需先核对。
 cordis.patch.yml[FC8T]: F:声明收藏出土的独立 DSH 插件身份、会议策略和北京时间 05:20 的收藏检查时刻 | R:code:index.js,code:douyin-host.js,code:package.json | A:DSH 插件组合器从 insert 创建实例 | S:装配的 ID 和包名须与客户端模块及包元数据一致。定时启用状态保存在队列。
 douyin-host.js[IB8M]: F:以同一抖音 CLI 装配账号状态、扫码和收藏队列，接入抖音素材、妙记转写和模型并交付飞书文字记录、段落链接及回链 | R:code:douyin.js,code:douyin-media.js,code:douyin-note.js,code:index.js | A:createDouyinHost、mountDouyinTools、createNoteDelivery | S:扫码核对使用队列文件既有账号，查看状态和完成授权不写绑定。工具名用 unearthed_favorites 前缀。上传走工作目录内相对路径；批查转写失败仍核对目标是否可重试。纪要写前回读段落块，回链核对已有地址后以修订号局部写入。缓存清理跳过符号链接。
@@ -27,7 +27,7 @@ zh.json[CL3T]: F:中文插件元信息，展示收藏出土及抖音转妙记、
 ===/<repository>/docs/===
 README.md[SV3T]: F:说明收藏出土静态介绍页的预览、从 main 分支的 docs 目录发布 GitHub Pages，以及页面资源维护方式 | R:code:docs/index.html,code:docs/style.css,code:docs/app.js | A:站点维护者 | S:界面示例来自当前客户端并使用示例数据，公开包可解析后才更新公开安装说明。
 app.js[AU4S]: F:介绍页交互：导航吸顶、IntersectionObserver 入场动画与章节高亮、复制命令，并提供 __lmReady 兜底信号 | R:code:docs/index.html,code:docs/style.css | A:介绍页（defer 加载） | S:-
-index.html[EU5L]: F:介绍抖音收藏整理、笔记库和会议纪要，提供源码安装指引，并链接收藏出土的公开仓库、README 和更新日志 | R:code:docs/style.css,code:docs/app.js,code:docs/README.md,code:README.md,code:CHANGELOG.md | A:GitHub Pages 介绍页及其搜索和分享元数据 | S:界面截图使用当前客户端与示例数据。公开包尚不可用时保留本地目录安装说明；页脚以一行说明源自妙记工作台。
+index.html[EU5L]: F:介绍抖音收藏整理、笔记库与会议纪要，在首屏提供安装入口，展示可复制的 npm 包名安装命令、下载备选与飞书和抖音授权步骤 | R:code:docs/style.css,code:docs/app.js,code:docs/README.md,code:README.md,code:CHANGELOG.md | A:GitHub Pages 介绍页及其搜索与分享元数据 | S:安装命令的可见文本与复制按钮 data-copy 保持一致。截图使用当前客户端和示例数据。页脚保留上游出处。
 style.css[CU4L]: F:提供介绍页的点阵背景、首屏图标与品牌文字组合、截图容器、三步收藏流程和响应式排版 | R:code:docs/index.html | A:GitHub Pages 介绍页样式表 | S:-
 
 ===/<repository>/edge-extension/===

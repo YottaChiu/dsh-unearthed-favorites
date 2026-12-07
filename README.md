@@ -9,13 +9,15 @@
 
 ## 安装
 
-1. **准备飞书账号。** 安装飞书命令行工具 `lark-cli`（1.0.99 或更新版本）。在终端运行 `lark-cli auth status`，确认已用自己的飞书账号登录。如果还没登录，运行 `lark-cli auth login`，按提示完成授权。 [飞书命令行工具安装说明](https://github.com/larksuite/cli)
-2. **准备插件文件。** 下载并解压本项目源码，在电脑上找到包含 `package.json` 的那一层文件夹。如果你在 GitHub 上看这份说明，可以点 **Code → Download ZIP**。
-3. **添加到 DSH。** 在桌面 DSH 打开 **插件 → 添加插件**，把下面的目录换成你电脑上的实际路径，粘贴到输入框。装好后刷新 DSH，在左侧栏点音符图标「收藏出土」。
+首次使用请先打开一次 DeepSeek Harness 桌面版，再完全退出。然后在终端运行下面的命令。
 
-   ```text
-   link:/你的目录/dsh-unearthed-favorites
-   ```
+```bash
+dsh plugin --profile desktop add dsh-unearthed-favorites
+```
+
+装好后重新打开 DSH，在左侧栏点击「收藏出土」。 [npm 包](https://www.npmjs.com/package/dsh-unearthed-favorites) · [GitHub Releases 安装包](https://github.com/YottaChiu/dsh-unearthed-favorites/releases/latest)
+
+**使用飞书功能前**，在运行 DSH 的设备上安装 `lark-cli`（1.0.99 或更新版本），运行 `lark-cli auth status` 检查账号。需要授权时运行 `lark-cli auth login`。 [飞书命令行工具安装说明](https://github.com/larksuite/cli)
 
 **想读取抖音收藏列表？** 在运行 DSH 的设备上安装抖音开放平台的 `douyin-open-cli`，再到「收藏出土 → 抖音收藏」点击「扫码登录」，用收藏视频的那个抖音账号扫码。也可以在运行 DSH 的设备上通过 `douyin-open-cli auth login` 登录。只整理飞书会议的话，可以跳过这一步。 [抖音命令行工具安装说明](https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md)
 
