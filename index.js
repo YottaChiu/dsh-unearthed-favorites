@@ -436,11 +436,12 @@ export function apply(ctx, config = {}) {
     return createTime >= windowStartMs()
   }
 
-  function completedVideoRecords() {
+  function completedVideoRecords(includeShared = true) {
+    let local = []
     try {
       const host = getVideoHost()
       const { items } = lockHeld ? host.queue.state() : host.readState()
-      return items.filter((item) => item.status === 'ready' && item.noteUrl).map((item) => ({
+      local = items.filter((item) => item.status === 'ready' && item.noteUrl).map((item) => ({
         token: `douyin:${item.id}`,
         source: 'douyin',
         sourceUrl: item.url,
@@ -451,8 +452,28 @@ export function apply(ctx, config = {}) {
       }))
     } catch (error) {
       console.error('[unearthed-favorites] 读取抖音笔记失败：', error?.message ?? error)
-      return []
     }
+    if (!includeShared) return local
+    const records = new Map(local.map((record) => [record.token, record]))
+    for (const row of Object.values(store.shared.rows)) {
+      if (row.sourceUrl && row.docUrl && !records.has(row.token)) records.set(row.token, indexRowRecord(row))
+    }
+    return [...records.values()]
+  }
+
+  function indexRowRecord(row) {
+    return {
+      token: row.token,
+      source: row.sourceUrl ? 'douyin' : { kind: 'index' },
+      sourceUrl: row.sourceUrl,
+      feishu: { title: row.title, url: row.minutesUrl, createTime: row.whenMs, durationMs: row.durationMs },
+      delivery: { docToken: row.docToken, docUrl: row.docUrl },
+      processing: { stage: row.docUrl ? 'ready' : 'discovered' },
+    }
+  }
+
+  function libraryArchived(token) {
+    return store.shared.rows[token]?.archived === true
   }
 
   function visibleRecords() {
@@ -462,7 +483,15 @@ export function apply(ctx, config = {}) {
       return token ? [token] : []
     }))
     const meetings = listRecords().filter((record) => !minuteTokens.has(record.token) && isVisible(record))
-    return [...meetings, ...videos].sort((a, b) => (b.feishu?.createTime ?? 0) - (a.feishu?.createTime ?? 0))
+    return [...meetings, ...videos].filter((record) => !libraryArchived(record.token))
+      .sort((a, b) => (b.feishu?.createTime ?? 0) - (a.feishu?.createTime ?? 0))
+  }
+
+  function archivedLibraryRecords() {
+    const videos = new Map(completedVideoRecords().map((record) => [record.token, record]))
+    return Object.values(store.shared.rows).filter((row) => row.archived)
+      .map((row) => videos.get(row.token) ?? (Object.hasOwn(store.items, row.token) ? store.items[row.token] : indexRowRecord(row)))
+      .sort((a, b) => (b.feishu?.createTime ?? 0) - (a.feishu?.createTime ?? 0))
   }
 
   // 计数口径必须能对上：all = pending + ready + failed
@@ -484,6 +513,7 @@ export function apply(ctx, config = {}) {
   function publicRecord(record) {
     return {
       token: record.token,
+      archived: libraryArchived(record.token),
       title: record.generated?.title || record.feishu?.title || '(未命名)',
       originalTitle: record.original?.title || record.feishu?.title || '',
       oneLiner: record.generated?.oneLiner ?? '',
@@ -664,12 +694,12 @@ export function apply(ctx, config = {}) {
   }
 
   let syncInFlight
-  function syncOnce() {
-    syncInFlight ??= runSync().finally(() => { syncInFlight = undefined })
+  function syncOnce(options) {
+    syncInFlight ??= runSync(options).finally(() => { syncInFlight = undefined })
     return syncInFlight
   }
 
-  async function runSync() {
+  async function runSync({ forceIndex = false } = {}) {
     if (disposed) return { ok: false, error: '插件已卸载', added: 0 }
 
     // 非持锁实例不做发现，只同步磁盘状态（另一台 DSH 实例在写）。
@@ -679,10 +709,10 @@ export function apply(ctx, config = {}) {
         lockHeld = false
         resetVideoHost()
       }
-      const before = `${store.lastSync}|${Object.keys(store.items).length}`
+      const before = `${store.rev}|${store.lastSync}|${Object.keys(store.items).length}`
       loadStore()
       // 跟着别人的写入走：磁盘变了也要通知本进程的面板，否则它会一直停在旧数据。
-      if (`${store.lastSync}|${Object.keys(store.items).length}` !== before) broadcastRev('follower')
+      if (`${store.rev}|${store.lastSync}|${Object.keys(store.items).length}` !== before) broadcastRev('follower')
       return { ok: true, added: 0, shared: true, total: Object.keys(store.items).length }
     }
     if (!wasOwner) {
@@ -777,7 +807,7 @@ export function apply(ctx, config = {}) {
     }
 
     // 索引文档是跨机器的共享状态：别的设备整理过的妙记，这里直接采纳。
-    const adopted = await refreshSharedIndex()
+    const adopted = await refreshSharedIndex({ force: forceIndex })
     if (disposed) return { ok: false, error: '插件已卸载', added: 0 }
 
     // 每轮同步后都推一次：即使没有新妙记，lastSync 也变了，面板上的「几秒前」
@@ -822,16 +852,20 @@ export function apply(ctx, config = {}) {
 
   function parseIndexRows(markdown) {
     const rows = []
+    let archiveTable = false
     for (const rawLine of String(markdown ?? '').split('\n')) {
       const line = rawLine.trim()
+      if (/^#+\s+/.test(line)) archiveTable = /^#+\s+已移出笔记库$/.test(line)
       if (!line.startsWith('|')) continue
       if (/^\|[\s:|-]+\|$/.test(line)) continue
       const cells = splitTableRow(line)
+      const archivedToken = archiveTable ? cells.shift() : ''
       if (cells.length < 5) continue
+      if (archiveTable && !/^(?:[A-Za-z0-9]+|douyin:[1-9]\d{0,23})$/.test(archivedToken ?? '')) continue
       const minutesUrl = /\((https?:[^)]+\/minutes\/([A-Za-z0-9]+)[^)]*)\)/.exec(cells[3] ?? '')
       const docLink = /\((?:[^)]*?\/(?:docx|docs|wiki)\/([A-Za-z0-9]+)[^)]*)\)/.exec(cells[4] ?? '')
       const source = docLink && /\((https:\/\/www\.douyin\.com\/video\/([1-9]\d{0,23}))\)/.exec(cells[5] ?? '')
-      const token = source ? `douyin:${source[2]}` : minutesUrl?.[2] ?? ''
+      const token = archivedToken || (source ? `douyin:${source[2]}` : minutesUrl?.[2] ?? '')
       if (!token) continue
       const when = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})$/.exec(cells[0] ?? '')
       const whenMs = when
@@ -850,6 +884,7 @@ export function apply(ctx, config = {}) {
         sourceUrl: source?.[1] ?? '',
         docToken: docLink?.[1] ?? '',
         docUrl: cells[4] ? (/\((https?:[^)]+)\)/.exec(cells[4])?.[1] ?? '') : '',
+        ...(archiveTable ? { archived: true } : {}),
       })
     }
     return rows
@@ -1009,20 +1044,32 @@ export function apply(ctx, config = {}) {
     const list = Array.isArray(rows) ? rows : Object.values(rows ?? {})
     const title = options.title ?? settings.indexTitle
     const lines = [`# ${title}`, '']
-    const hasVideos = list.some((row) => row.sourceUrl)
+    const activeRows = list.filter((row) => !row.archived)
+    const archivedRows = list.filter((row) => row.archived)
     if (options.banner) lines.push(`> ⚠️ ${options.banner}`, '')
     lines.push(
-      `> 由「收藏出土」自动维护${options.marker === false ? '' : ` · 索引标识 ${INDEX_MARKER}`} · 最后更新 ${toIsoSeconds(now())} · 共 ${list.length} 条`,
+      `> 由「收藏出土」自动维护${options.marker === false ? '' : ` · 索引标识 ${INDEX_MARKER}`} · 最后更新 ${toIsoSeconds(now())} · 共 ${activeRows.length} 条`,
       '',
-      `| 时间 | 标题 | 时长 | 妙记 | 纪要文档 |${hasVideos ? ' 原视频 |' : ''}`,
-      `|---|---|---|---|---|${hasVideos ? '---|' : ''}`,
     )
-    for (const row of list) {
-      const duration = row.sourceUrl && !row.durationMs ? '—' : `${Math.max(1, Math.round((row.durationMs ?? 0) / 60000))}m`
-      const minute = row.minutesUrl ? `[妙记](${row.minutesUrl})` : '—'
-      const note = row.sourceUrl ? '飞书笔记' : '纪要'
-      const source = row.sourceUrl ? `[抖音](${row.sourceUrl})` : '—'
-      lines.push(`| ${escapeCell(toIsoSeconds(row.whenMs ?? 0))} | ${escapeCell(row.title ?? '')} | ${duration} | ${minute} | [${note}](${row.docUrl}) |${hasVideos ? ` ${source} |` : ''}`)
+    function appendTable(tableRows, archived = false) {
+      const hasVideos = tableRows.some((row) => row.sourceUrl)
+      lines.push(
+        `|${archived ? ' 记录 ID |' : ''} 时间 | 标题 | 时长 | 妙记 | 纪要文档 |${hasVideos ? ' 原视频 |' : ''}`,
+        `|${archived ? '---|' : ''}---|---|---|---|---|${hasVideos ? '---|' : ''}`,
+      )
+      for (const row of tableRows) {
+        const duration = !row.durationMs && (row.sourceUrl || !row.docUrl)
+          ? '—' : `${Math.max(1, Math.round((row.durationMs ?? 0) / 60000))}m`
+        const minute = row.minutesUrl ? `[妙记](${row.minutesUrl})` : '—'
+        const note = row.docUrl ? `[${row.sourceUrl ? '飞书笔记' : '纪要'}](${row.docUrl})` : '—'
+        const source = row.sourceUrl ? `[抖音](${row.sourceUrl})` : '—'
+        lines.push(`|${archived ? ` ${row.token} |` : ''} ${escapeCell(toIsoSeconds(row.whenMs ?? 0))} | ${escapeCell(row.title ?? '')} | ${duration} | ${minute} | ${note} |${hasVideos ? ` ${source} |` : ''}`)
+      }
+    }
+    appendTable(activeRows)
+    if (archivedRows.length) {
+      lines.push('', '## 已移出笔记库', '')
+      appendTable(archivedRows, true)
     }
     return lines.join('\n')
   }
@@ -1064,7 +1111,7 @@ export function apply(ctx, config = {}) {
 
   /** 把索引行采纳进本地库：别的设备已经做过的，这里就不该再显示「未生成」。 */
   function adoptIndexRow(row, stats) {
-    if (!row?.token || row.sourceUrl) return
+    if (!row?.token || row.sourceUrl || !row.docUrl) return
     const record = store.items[row.token]
     if (!record) {
       // 本地从没发现过（例如超出搜索窗口）：按索引行补一条已完成记录
@@ -1133,15 +1180,8 @@ export function apply(ctx, config = {}) {
    * 拉一次共享索引并采纳。只有持锁实例会写库；每台机器最多每 5 分钟拉一次，
    * 发现本机有「没有 docUrl 的记录」时也不额外加调用（靠 TTL 兜住）。
    */
-  let refreshing = null
-
-  async function refreshSharedIndex(options = {}) {
-    // 单飞：启动刷新、轮询同步、建索引可能同时想刷新，别并发打同一批接口
-    if (refreshing) return refreshing
-    refreshing = runSharedRefresh(options).finally(() => {
-      refreshing = null
-    })
-    return refreshing
+  function refreshSharedIndex(options = {}) {
+    return queueIndexTask(() => runSharedRefresh(options))
   }
 
   async function runSharedRefresh(options = {}) {
@@ -1240,31 +1280,34 @@ export function apply(ctx, config = {}) {
       createTime: knownCreateTime(doc),
     }))
 
-    const rows = {}
-    for (const doc of docs) {
+    const rows = Object.create(null)
+    for (const doc of [canonical, ...duplicates]) {
       for (const row of doc.rows) {
         // 多份索引里同一条妙记以先读到的（主文档优先）为准
         if (!rows[row.token]) rows[row.token] = row
       }
     }
-    store.shared = { ...store.shared, rows, fetchedAt: now(), failedAt: 0 }
+    setSharedIndexRows(rows, { fetchedAt: now(), failedAt: 0 })
     for (const row of Object.values(rows)) adoptIndexRow(row, stats)
     saveStore()
 
-    if (!options.skipRebuild && (stats.adopted || stats.added)) {
+    const canonicalTokens = new Set(canonical.rows.map((row) => row.token))
+    const additionalRows = Object.values(rows).filter((row) => !canonicalTokens.has(row.token))
+    if (!options.skipRebuild && additionalRows.length) {
       // 采纳完就补全主索引：否则面板已经显示「已整理」，用户点开「索引」
       // 却看不到这几条，又得怀疑同步没跑。
       try {
-        await rebuildIndex()
+        await doRebuildIndex({ additionalRows })
       } catch (error) {
         console.warn('[unearthed-favorites] 采纳远端记录后更新索引失败：', error?.message ?? error)
+        return stats
       }
     }
 
     // 合并完把重复索引文档收成「历史副本」：以后任何设备都不会再把它
     // 当成第二份主索引；不删除用户文档。
-    for (const doc of duplicates) {
-      await retireIndexDoc(doc, canonical, Object.values(rows))
+    for (const doc of options.skipRebuild ? [] : duplicates) {
+      await retireIndexDoc(doc, canonical, Object.values(rows).filter((row) => !row.archived))
     }
     return stats
   }
@@ -1425,84 +1468,151 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  // 串行化索引重建：采纳远端记录后的自动重建和「生成纪要」后的重建可能同时
-  // 在跑，并发覆盖会让后完成的旧快照把新行写没。排队后每次都用最新快照。
-  let rebuildQueue = Promise.resolve()
+  // 刷新和写回共用一条队列，避免读到的旧版本覆盖刚更新的移出状态。
+  let indexQueue = Promise.resolve()
+  const pendingArchiveChanges = new Set()
 
-  function rebuildIndex(options) {
-    const run = rebuildQueue.then(() => doRebuildIndex(options))
-    rebuildQueue = run.then(() => {}, () => {})
+  function queueIndexTask(task) {
+    const run = indexQueue.then(task)
+    indexQueue = run.then(() => {}, () => {})
     return run
   }
 
-  async function doRebuildIndex({ videosOnly = false } = {}) {
+  function rebuildIndex(options) {
+    return queueIndexTask(() => doRebuildIndex(options))
+  }
+
+  async function changeLibraryArchive(token, archived) {
+    if (disposed || !lockHeld || !acquireLock()) {
+      throw httpError(409, '请在运行同步的 DSH 实例中修改笔记库')
+    }
+    if (running.has(token) || (Object.hasOwn(store.items, token) && store.items[token].noteDelivery?.pending)) {
+      throw httpError(409, '请先完成这条笔记的整理或写入核对')
+    }
+    if (pendingArchiveChanges.has(token)) throw httpError(409, '正在同步这条笔记，请稍候')
+    if (!Object.hasOwn(store.items, token) && !Object.hasOwn(store.shared.rows, token)
+      && !completedVideoRecords(false).some((record) => record.token === token)) {
+      throw httpError(404, '找不到这条笔记')
+    }
+    pendingArchiveChanges.add(token)
+    try {
+      await rebuildIndex({ archiveChange: { token, archived } })
+      if (disposed) throw httpError(503, '插件已卸载')
+      flushStore()
+    } finally {
+      pendingArchiveChanges.delete(token)
+    }
+  }
+
+  function recordIndexRow(record) {
+    return {
+      token: record.token,
+      title: record.generated?.title ?? record.feishu?.title ?? '',
+      whenMs: record.feishu?.createTime ?? record.createdAt ?? 0,
+      durationMs: record.feishu?.durationMs ?? 0,
+      minutesUrl: record.feishu?.url ?? '',
+      sourceUrl: record.source === 'douyin' ? record.sourceUrl : '',
+      docToken: record.delivery?.docToken ?? '',
+      docUrl: record.delivery?.docUrl ?? '',
+    }
+  }
+
+  function setSharedIndexRows(rows, metadata) {
+    const previous = store.shared.rows
+    const archiveChanged = Object.values(rows).some((row) => row.archived && !previous[row.token]?.archived)
+      || Object.values(previous).some((row) => row.archived && !rows[row.token]?.archived)
+    store.shared = { ...store.shared, ...metadata, rows }
+    if (archiveChanged) {
+      searchCache.clear()
+      broadcastRev('library-archive')
+    }
+  }
+
+  async function doRebuildIndex({ videosOnly = false, archiveChange, additionalRows = [] } = {}) {
     if (disposed) return
     if (!store.index.token) {
-      // 先看云端有没有别的机器建过的索引文档，避免每台机器各建一份
-      // skipRebuild：本函数接下来自己就会重建，别让采纳路径反过来排队等自己
-      await refreshSharedIndex({ force: true, skipRebuild: true })
+      // 先采纳云端现有索引，避免每台设备各建一份。
+      await runSharedRefresh({ force: true, skipRebuild: true })
       if (disposed) return
     }
     if (!store.index.token) {
-      // 发现通道全挂时绝不新建：否则第三台设备会在搜索抖动时又造一份索引
       if (store.shared.discoveryOk === false) {
         throw new Error('暂时读不到云端索引（云空间清单和全文搜索都失败），为避免重复创建索引，请稍后重试')
       }
       const created = await createDoc(settings.indexTitle, indexMarkdown([]))
       store.index = { token: created.token, url: created.url, createTime: now() }
+      saveStore()
     }
-    const videos = completedVideoRecords()
-    const rows = [...listRecords(), ...videos]
-      .filter((record) => record.delivery?.docUrl)
-      .map((record) => ({
-        token: record.token,
-        title: record.generated?.title ?? record.feishu?.title ?? '',
-        whenMs: record.feishu?.createTime ?? record.createdAt ?? 0,
-        durationMs: record.feishu?.durationMs ?? 0,
-        minutesUrl: record.feishu?.url ?? '',
-        sourceUrl: record.source === 'douyin' ? record.sourceUrl : '',
-        docUrl: record.delivery.docUrl,
-      }))
-    // 合并：远端索引里「本机还不认识」的行原样保留，否则两台机器会互相删条目。
-    // 但只用 5 分钟前的快照不够：写前再强读一次，把「两台同时重建 → 后写完的
-    // 把新行覆盖掉」的窗口从 5 分钟缩到一个往返（多一次 docs +fetch）。
     const latest = await fetchIndexDoc(store.index.token)
     if (disposed) return
-    const snapshot = store.shared?.rows ?? {}
-    if ((videosOnly || videos.length || Object.values(snapshot).some((row) => row.sourceUrl))
-      && (!latest || !isOurIndexDoc(latest))) throw new Error('暂时无法核对飞书索引，稍后重试')
-    const remoteRows = latest && (videosOnly || latest.rows.length)
-      ? Object.fromEntries(latest.rows.map((row) => [row.token, row]))
-      : snapshot
+    const videos = completedVideoRecords(false)
+    if (!isOurIndexDoc(latest)) {
+      throw new Error('暂时无法核对飞书索引，稍后重试')
+    }
+    const remoteRows = Object.fromEntries([...additionalRows, ...latest.rows].map((row) => [row.token, row]))
     if (videosOnly && !videoIndexNeedsUpdate(videos, remoteRows)) {
-      store.shared = { ...store.shared, rows: remoteRows }
+      setSharedIndexRows(remoteRows)
       saveStore()
       return
     }
-    const seen = new Set(rows.map((row) => row.token))
-    for (const row of Object.values(remoteRows)) {
-      if (!row?.token || seen.has(row.token) || !row.docUrl) continue
-      rows.push(row)
+    if (!Number.isSafeInteger(latest.revisionId) || latest.revisionId <= 0) {
+      throw new Error('暂时无法确认飞书索引版本，稍后重试')
     }
-    rows.sort((a, b) => (b.whenMs ?? 0) - (a.whenMs ?? 0))
-    await overwriteDoc(store.index.token, indexMarkdown(rows), latest?.revisionId)
+
+    // 飞书的移出状态优先，普通整理和索引重建都不能把同一行加回主表。
+    const nextRows = Object.assign(Object.create(null), remoteRows)
+    for (const record of [...listRecords(), ...videos]) {
+      if (record.delivery?.docUrl && !remoteRows[record.token]?.archived) {
+        nextRows[record.token] = recordIndexRow(record)
+      }
+    }
+    if (archiveChange) {
+      const { token, archived } = archiveChange
+      const record = Object.hasOwn(store.items, token) ? store.items[token] : videos.find((item) => item.token === token)
+      const row = nextRows[token] ?? (record && recordIndexRow(record))
+      if (!row) throw httpError(404, '找不到这条笔记')
+      if (Boolean(remoteRows[token]?.archived) === archived) {
+        setSharedIndexRows(remoteRows)
+        saveStore()
+        return
+      }
+      if (archived) {
+        nextRows[token] = { ...row, archived: true }
+      } else if (row.docUrl) {
+        nextRows[token] = { ...row }
+        delete nextRows[token].archived
+      } else {
+        delete nextRows[token]
+      }
+    }
+    const rows = Object.values(nextRows).sort((a, b) => (b.whenMs ?? 0) - (a.whenMs ?? 0))
+    try {
+      await overwriteDoc(store.index.token, indexMarkdown(rows), latest?.revisionId)
+    } catch (error) {
+      if (!archiveChange || disposed) throw error
+      const confirmed = await fetchIndexDoc(store.index.token)
+      const row = confirmed?.rows.find((entry) => entry.token === archiveChange.token)
+      const expected = nextRows[archiveChange.token]
+      if (disposed || !isOurIndexDoc(confirmed) || Boolean(row?.archived) !== archiveChange.archived
+        || (expected?.docUrl && row?.docUrl !== expected.docUrl)) throw error
+      setSharedIndexRows(Object.fromEntries(confirmed.rows.map((entry) => [entry.token, entry])))
+      return
+    }
     if (disposed) return
-    // 刚写进去的就是当前权威内容，直接同步到内存快照，省一次回读
-    const nextRows = {}
-    for (const row of rows) nextRows[row.token] = row
-    store.shared = { ...store.shared, rows: nextRows, fetchedAt: now() }
+    setSharedIndexRows(nextRows, { fetchedAt: now() })
     broadcastRev('index')
   }
 
   async function syncVideoIndex() {
     if (disposed || !lockHeld) return
-    if (videoIndexNeedsUpdate(completedVideoRecords(), store.shared?.rows ?? {})) await rebuildIndex({ videosOnly: true })
+    if (videoIndexNeedsUpdate(completedVideoRecords(false), store.shared.rows)) await rebuildIndex({ videosOnly: true })
   }
 
   function videoIndexNeedsUpdate(videos, rows) {
-    return videos.some((record) => rows[record.token]?.docUrl !== record.delivery.docUrl
+    return videos.some((record) => !rows[record.token]?.archived
+      && (rows[record.token]?.docUrl !== record.delivery.docUrl
       || rows[record.token]?.sourceUrl !== record.sourceUrl
-      || rows[record.token]?.minutesUrl !== (record.feishu.url ?? ''))
+      || rows[record.token]?.minutesUrl !== (record.feishu.url ?? '')))
   }
 
   // ------------------------------------------------------- hydrate from doc
@@ -2011,8 +2121,12 @@ export function apply(ctx, config = {}) {
     }
     const record = store.items[token]
     if (!record) throw new Error('找不到这条妙记')
+    if (libraryArchived(token) || pendingArchiveChanges.has(token)) {
+      return { ok: false, error: '这条笔记已移出或正在同步，请恢复后再整理' }
+    }
     if (running.has(token)) return { ok: false, error: '这条妙记正在处理中' }
 
+    const previousProcessing = record.processing
     running.set(token, true)
     record.processing = { ...record.processing, stage: 'fetching', attempts: (record.processing?.attempts ?? 0) + 1, lastError: null }
     broadcastRev('stage:fetching')
@@ -2020,11 +2134,8 @@ export function apply(ctx, config = {}) {
     try {
       if (!record.noteDelivery) {
         // 先检查共享索引，复用其他设备已交付的主文档。
-        if (!record.delivery?.docToken && await adoptRemoteResult(record)) {
-          record.processing = { ...record.processing, stage: 'ready', lastError: null }
-          broadcastRev('stage:converged')
-          return { ok: true, converged: true, record: publicRecord(record) }
-        }
+        const existing = await reuseRemoteNote(record, previousProcessing)
+        if (existing) return existing
         const detail = await runCli([
           'minutes', '+detail',
           '--minute-tokens', token,
@@ -2094,11 +2205,8 @@ export function apply(ctx, config = {}) {
         if (disposed) return { ok: false, error: '插件已卸载，本次结果未写入' }
         const transcriptHash = createHash('sha256').update(JSON.stringify(draft.paragraphs)).digest('hex')
         // 模型生成期间另一台设备可能已交付，创建前再收敛一次。
-        if (settings.createDocs !== false && !record.delivery?.docToken && await adoptRemoteResult(record)) {
-          record.processing = { ...record.processing, stage: 'ready', lastError: null }
-          broadcastRev('stage:converged')
-          return { ok: true, converged: true, record: publicRecord(record) }
-        }
+        const delivered = settings.createDocs !== false && await reuseRemoteNote(record, previousProcessing)
+        if (delivered) return delivered
         const transcriptDoc = settings.createDocs !== false ? await findReusableTranscript(record, draft, transcriptHash) : {}
         const job = {
           title: draft.title || recordTitle(record),
@@ -2241,33 +2349,40 @@ export function apply(ctx, config = {}) {
    * 收敛检查：按 token 直读主索引文档（一次 docs +fetch，不走整套发现），
    * 找这条妙记有没有别的设备已经写过的纪要。有就采纳指针，本地内容留作草稿。
    */
-  async function adoptRemoteResult(record) {
-    const docToken = store.index?.token
-    if (!docToken) return false
-    let fetched = null
-    try {
-      fetched = await fetchIndexDoc(docToken)
-    } catch {
-      return false
-    }
-    if (!fetched || disposed) return false
-    const row = (fetched.rows ?? []).find((item) => item?.token === record.token && item.docUrl)
-    if (!row) return false
-    record.delivery = {
-      ...record.delivery,
-      docToken: row.docToken || '',
-      docUrl: row.docUrl,
-      adoptedAt: now(),
-      // 本地这份是自己跑的，没建文档：面板据此说明「纪要在其他设备已生成」
-      localOnly: true,
-    }
-    if (row.title && !record.feishu?.title) record.feishu = { ...record.feishu, title: row.title }
-    return true
+  function reuseRemoteNote(record, previousProcessing) {
+    return queueIndexTask(async () => {
+      const token = record.token
+      const docToken = store.index.token
+      const fetched = !record.delivery?.docToken && docToken
+        ? await fetchIndexDoc(docToken).catch(() => null) : null
+      if (disposed) return { ok: false, error: '插件已卸载' }
+      const row = isOurIndexDoc(fetched) ? fetched.rows.find((item) => item.token === token) : undefined
+      if (row?.archived || libraryArchived(token)) {
+        record.processing = previousProcessing
+        if (row?.archived) setSharedIndexRows({ ...store.shared.rows, [token]: row })
+        broadcastRev('stage:archived')
+        return { ok: false, error: '这条笔记已移出，请恢复后再整理' }
+      }
+      if (!row?.docUrl) return null
+      record.delivery = {
+        ...record.delivery,
+        docToken: row.docToken || '',
+        docUrl: row.docUrl,
+        adoptedAt: now(),
+        // 本机留着草稿，飞书使用另一台设备已生成的文档。
+        localOnly: true,
+      }
+      if (row.title && !record.feishu?.title) record.feishu = { ...record.feishu, title: row.title }
+      record.processing = { ...record.processing, stage: 'ready', lastError: null }
+      broadcastRev('stage:converged')
+      return { ok: true, converged: true, record: publicRecord(record) }
+    })
   }
 
   /** 四道闸门：总开关、时长、沉淀期、标题黑名单（外加「只认启用之后的新妙记」）。 */
   function autoGate(record) {
     if (settings.autoProcess === false) return null
+    if (libraryArchived(record.token) || pendingArchiveChanges.has(record.token)) return null
     if (record.noteDelivery?.pending) return null
     const stage = record?.processing?.stage ?? 'discovered'
     if (stage !== 'discovered') {
@@ -2383,7 +2498,9 @@ export function apply(ctx, config = {}) {
     // 同一句话一分钟内只打一次模型：用户改一个字重回车很常见
     const cacheKey = query.toLowerCase()
     const cached = searchCache.get(cacheKey)
-    if (cached && now() - cached.at < SEARCH_CACHE_TTL_MS) return { ...cached.value, cached: true }
+    if (cached && now() - cached.at < SEARCH_CACHE_TTL_MS) return {
+      ...cached.value, hits: cached.value.hits.filter((hit) => !libraryArchived(hit.token)), cached: true,
+    }
     if (searchRunning) return { ok: false, error: '上一条还在检索，稍等一下' }
 
     const index = searchIndexRows(records.slice(0, SEARCH_INDEX_MAX))
@@ -2430,6 +2547,7 @@ export function apply(ctx, config = {}) {
         if (!byId.has(id) || seen.has(id)) continue
         seen.add(id)
         const row = byId.get(id)
+        if (libraryArchived(row.token)) continue
         hits.push({
           token: row.token,
           title: row.title,
@@ -2865,9 +2983,19 @@ export function apply(ctx, config = {}) {
             ok: true,
             rev: store.rev ?? 0,
             items: records,
+            archivedItems: archivedLibraryRecords().slice(0, 1000).map(publicRecord),
             total: all.length,
             counts: stageCounts(all),
           })
+        }
+        if (req.method === 'POST' && path === '/unearthed-favorites/library/archive') {
+          const body = await readBody(req)
+          const token = typeof body.token === 'string' ? body.token : ''
+          if (!/^(?:[A-Za-z0-9]+|douyin:[1-9]\d{0,23})$/.test(token) || typeof body.archived !== 'boolean') {
+            return sendJson(res, 400, { ok: false, error: '缺少有效笔记或移出状态' })
+          }
+          await changeLibraryArchive(token, body.archived)
+          return sendJson(res, 200, { ok: true, archived: body.archived })
         }
         if (req.method === 'POST' && path === '/unearthed-favorites/search') {
           const body = await readBody(req)
@@ -2899,7 +3027,12 @@ export function apply(ctx, config = {}) {
               hydrateError: result.ok ? null : result.error?.message ?? '读取飞书笔记失败',
             })
           }
-          if (!Object.hasOwn(store.items, token)) return sendJson(res, 404, { ok: false, error: '找不到这条妙记' })
+          if (!Object.hasOwn(store.items, token)) {
+            if (libraryArchived(token)) {
+              return sendJson(res, 200, { ok: true, item: publicRecord(indexRowRecord(store.shared.rows[token])) })
+            }
+            return sendJson(res, 404, { ok: false, error: '找不到这条妙记' })
+          }
           const record = store.items[token]
           // 本机没有摘要正文、但有文档指针（别的设备做的）：直接把文档正文回读出来，
           // 面板照常渲染，不需要用户自己跳浏览器。
@@ -2944,7 +3077,7 @@ export function apply(ctx, config = {}) {
           }
         }
         if (req.method === 'POST' && path === '/unearthed-favorites/sync') {
-          const result = await syncOnce()
+          const result = await syncOnce({ forceIndex: true })
           return sendJson(res, 200, result)
         }
         if (req.method === 'POST' && path === '/unearthed-favorites/process') {

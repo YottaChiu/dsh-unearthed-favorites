@@ -14,6 +14,7 @@ window.__ModuleLoader__.load({
       { id: 'pending', label: '待整理' },
       { id: 'ready', label: '已整理' },
       { id: 'failed', label: '失败' },
+      { id: 'archived', label: '已移出' },
     ]
     const STAGE_LABEL = {
       discovered: '待整理',
@@ -719,6 +720,15 @@ window.__ModuleLoader__.load({
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .lm-actions { display: flex; align-items: center; gap: 3px; flex: none; margin-top: -2px; }
+.lm-note-menu { position: relative; flex: none; }
+.lm-note-menu summary { list-style: none; }
+.lm-note-menu summary::-webkit-details-marker { display: none; }
+.lm-note-menu-actions {
+  position: absolute; z-index: 5; top: calc(100% + 4px); right: 0;
+  padding: 4px; border: 1px solid var(--lm-border-soft); border-radius: 8px;
+  background: var(--lm-surface); box-shadow: var(--lm-shadow-pop);
+}
+.lm-note-menu-actions button { white-space: nowrap; }
 .lm-detail-meta {
   display: flex; align-items: center; flex-wrap: wrap;
   gap: 4px 8px; margin-top: 6px;
@@ -1036,6 +1046,10 @@ window.__ModuleLoader__.load({
 .lm-toast[data-tone="ok"] svg { color: #6ee7a3; }
 .lm-toast[data-tone="err"] svg { color: #ff9b9b; }
 .lm-toast[data-tone="warn"] svg { color: #ffd18a; }
+.lm-toast-action {
+  cursor: pointer; border: 0; background: transparent; color: inherit;
+  font: inherit; font-weight: 600; text-decoration: underline; white-space: nowrap;
+}
 
 /* ---------------------------------------------------------------- keyframes */
 @keyframes lm-spin { to { transform: rotate(360deg); } }
@@ -1593,7 +1607,13 @@ window.__ModuleLoader__.load({
         tone === 'ok' ? h(IconCheck, { size: 15 })
           : tone === 'err' ? h(IconAlert, { size: 15 })
             : h(IconClock, { size: 15 }),
-        h('span', null, props.toast.text))
+        h('span', null, props.toast.text),
+        props.toast.undo ? h('button', {
+          type: 'button', className: 'lm-toast-action', onClick: props.toast.undo,
+          disabled: props.busy,
+          onFocus: () => props.onUndoFocus(true),
+          onBlur: () => props.onUndoFocus(false),
+        }, '撤销') : null)
     }
 
     // ---------------------------------------------------------------- sync badge
@@ -1981,7 +2001,39 @@ window.__ModuleLoader__.load({
           updatedAt ? h('span', { className: 'lm-foot-item' }, `更新于 ${relativeTime(updatedAt.getTime())}`) : null))
     }
 
-    function VideoNoteDetail({ detail, onBack, onReload, loading, scrollRef }) {
+    function NoteLibraryAction({ item, onArchive, archiveBusy, blocked }) {
+      if (item.archived) return h('button', {
+        type: 'button', className: 'lm-btn lm-btn-primary', disabled: archiveBusy,
+        onClick: () => onArchive(item.token, false),
+      }, '恢复到笔记库')
+      return h('details', {
+        className: 'lm-note-menu',
+        onBlur: (event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
+        },
+        onKeyDown: (event) => {
+          if (event.key !== 'Escape' || !event.currentTarget.open) return
+          event.stopPropagation()
+          event.currentTarget.open = false
+          event.currentTarget.querySelector('summary')?.focus()
+        },
+      },
+      h('summary', { className: 'lm-btn lm-btn-quiet lm-icon-btn', title: '更多操作', 'aria-label': '更多操作' }, '···'),
+      h('div', { className: 'lm-note-menu-actions' },
+        h('button', {
+          type: 'button', className: 'lm-btn lm-btn-quiet',
+          disabled: archiveBusy || blocked,
+          title: blocked ? '请先完成整理或飞书写入核对' : '飞书文档和原始记录会保留',
+          onClick: (event) => {
+            const details = event.currentTarget.closest('details')
+            details.open = false
+            details.querySelector('summary')?.focus()
+            onArchive(item.token, true)
+          },
+        }, '移出笔记库')))
+    }
+
+    function VideoNoteDetail({ detail, onBack, onReload, loading, scrollRef, onArchive, archiveBusy }) {
       const { item, markdown, hydrateError } = detail
       const links = [
         [item.sourceUrl, '打开原视频', IconExternal],
@@ -2004,13 +2056,14 @@ window.__ModuleLoader__.load({
                     key: label, className: 'lm-btn lm-btn-quiet lm-btn-icon', href,
                     target: '_blank', rel: 'noreferrer', title: label, 'aria-label': label,
                   }, h(Icon, { size: 14 })) : null
-                }))),
+                }),
+                h(NoteLibraryAction, { key: item.token, item, onArchive, archiveBusy }))),
             h('div', { className: 'lm-detail-meta' },
               h('span', null, '抖音'),
               detail.modelInfo?.model ? h('span', null, modelDescription(detail.modelInfo)) : null,
               item.createTime ? h('span', null, relativeTime(item.createTime)) : null,
-              h('span', { className: 'lm-pill', 'data-tone': 'ok' },
-                h('span', { className: 'lm-pill-dot' }), '已整理')))),
+              h('span', { className: 'lm-pill', 'data-tone': item.archived ? 'muted' : 'ok' },
+                h('span', { className: 'lm-pill-dot' }), item.archived ? '已移出' : '已整理')))),
         h('div', { className: 'lm-detail-scroll', ref: scrollRef },
           h('div', { className: 'lm-detail-inner' },
             markdown
@@ -2049,7 +2102,8 @@ window.__ModuleLoader__.load({
       const serverProcessing = item.status === 'fetching' || item.status === 'summarizing' || item.status === 'delivering'
       const processing = working || serverProcessing
       const busyElsewhere = Boolean(props.busyAny) && !processing
-      const pill = statusPill(item, processing && !serverProcessing ? true : working)
+      const pill = item.archived ? { label: '已移出', tone: 'muted' }
+        : statusPill(item, processing && !serverProcessing ? true : working)
       const meta = [
         h('span', { key: 'time', className: 'lm-meta-item' }, h(IconClock, { size: 12 }), relativeTime(item.createTime) || '时间未知'),
         item.durationMs ? h('span', { key: 'dur', className: 'lm-meta-item' }, durationText(item.durationMs)) : null,
@@ -2063,7 +2117,7 @@ window.__ModuleLoader__.load({
       if (item.docUrl) {
         deliveryLabels.push(item.adoptedAt ? '纪要在其他设备已生成' : '纪要文档已生成')
         if (item.titleWrittenBack) deliveryLabels.push('标题已写回')
-        if (state?.index?.url) deliveryLabels.push('索引已更新')
+        if (state?.index?.url && !item.archived) deliveryLabels.push('索引已更新')
       } else if (!isPending(item.status) && item.status !== 'failed') {
         deliveryLabels.push('未生成纪要文档')
       }
@@ -2121,7 +2175,10 @@ window.__ModuleLoader__.load({
             }, h(IconSparkle, { size: 14 }), '本机重新生成')),
         })
         : null
-      const body = processing
+      const body = item.archived ? content || h(EmptyState, {
+        title: '已移出笔记库',
+        desc: '原始记录和已生成的飞书文档仍可打开。',
+      }) : processing
         ? h(ProgressCard, { stage: progressStage })
         : item.status === 'failed'
           ? h('div', content ? null : { className: 'lm-center' },
@@ -2191,7 +2248,7 @@ window.__ModuleLoader__.load({
             title: '打开文字记录',
           }, h(IconDoc, { size: 14 }), h('span', { className: 'lm-btn-label' }, '文字记录'))
           : null,
-        item.status === 'skipped' || item.pendingNoteWrite
+        item.archived || item.status === 'skipped' || item.pendingNoteWrite
           ? null
           : h('button', {
             type: 'button',
@@ -2215,7 +2272,7 @@ window.__ModuleLoader__.load({
               : h(IconSparkle, { size: 14 }),
           h('span', { className: 'lm-btn-label' }, actionLabel)),
         // 主动作固定贴在操作区最右侧
-        canSend
+        canSend && !item.archived
           ? h('button', {
             type: 'button',
             className: 'lm-btn lm-btn-primary',
@@ -2227,7 +2284,11 @@ window.__ModuleLoader__.load({
             ? h(IconSpinner, { size: 14, className: 'lm-spin' })
             : h(IconChat, { size: 14 }),
           h('span', { className: 'lm-btn-label' }, '发送到对话'))
-          : null)
+          : null,
+        h(NoteLibraryAction, {
+          key: item.token, item, onArchive: props.onArchive, archiveBusy: props.archiveBusy,
+          blocked: processing || Boolean(item.pendingNoteWrite),
+        }))
 
       const metaRow = h('div', { className: 'lm-detail-meta' },
         meta.map((node, index) => h(React.Fragment, { key: index }, index ? h('span', { className: 'lm-sep' }) : null, node)),
@@ -2927,7 +2988,7 @@ window.__ModuleLoader__.load({
       const [state, setState] = useState(null)
       const [showDouyin, setShowDouyin] = useState(false)
       const [showDouyinHistory, setShowDouyinHistory] = useState(false)
-      const [listData, setListData] = useState({ items: [], total: 0, counts: null })
+      const [listData, setListData] = useState({ items: [], archivedItems: [], total: 0, counts: null })
       const [selected, setSelected] = useState('')
       const [detail, setDetail] = useState(null)
       const [loadingDetail, setLoadingDetail] = useState(false)
@@ -2936,6 +2997,8 @@ window.__ModuleLoader__.load({
       const [working, setWorking] = useState('')
       const [error, setError] = useState('')
       const [toast, setToast] = useState(null)
+      const [undoFocused, setUndoFocused] = useState(false)
+      const [archiveBusy, setArchiveBusy] = useState(false)
       const [tick, setTick] = useState(0)
       const [filter, setFilter] = useState('all')
       const [mobileDetail, setMobileDetail] = useState(false)
@@ -2951,6 +3014,7 @@ window.__ModuleLoader__.load({
       const workingRef = useRef('')
       const sendingRef = useRef('')
       const syncingRef = useRef(false)
+      const archiveBusyRef = useRef(false)
       const listRef = useRef(null)
       const detailScrollRef = useRef(null)
       const searchRef = useRef(null)
@@ -2966,7 +3030,21 @@ window.__ModuleLoader__.load({
       }, [selected])
 
       const pushToast = useCallback((tone, text) => {
+        setUndoFocused(false)
         setToast({ tone, text, at: Date.now() })
+      }, [])
+
+      const applyList = useCallback((result) => {
+        setListData((previous) => {
+          if (result.rev != null && previous.rev > result.rev) return previous
+          return {
+            rev: result.rev,
+            items: Array.isArray(result.items) ? result.items : [],
+            archivedItems: Array.isArray(result.archivedItems) ? result.archivedItems : [],
+            total: result.total || 0,
+            counts: result.counts || null,
+          }
+        })
       }, [])
 
       // list + plugin state
@@ -2988,11 +3066,7 @@ window.__ModuleLoader__.load({
             .then((listRes) => {
               if (!alive) return
               if (listRes?.ok) {
-                setListData({
-                  items: Array.isArray(listRes.items) ? listRes.items : [],
-                  total: listRes.total || 0,
-                  counts: listRes.counts || null,
-                })
+                applyList(listRes)
                 setError('')
                 setSelected((previous) => previous || (listRes.items?.[0]?.token ?? ''))
               } else {
@@ -3020,7 +3094,7 @@ window.__ModuleLoader__.load({
           clearInterval(timer)
           if (loadRef.current === load) loadRef.current = () => {}
         }
-      }, [tick])
+      }, [tick, applyList])
 
       // 变化推送：只在挂载时建一条长连接，tick 变化（点同步、切筛选）不重连。
       useEffect(() => {
@@ -3130,27 +3204,21 @@ window.__ModuleLoader__.load({
             ])
             if (!alive) return
             if (detailRes?.ok && selectedRef.current === token) setDetail(detailRes)
-            if (listRes?.ok) {
-              setListData({
-                items: Array.isArray(listRes.items) ? listRes.items : [],
-                total: listRes.total || 0,
-                counts: listRes.counts || null,
-              })
-            }
+            if (listRes?.ok) applyList(listRes)
           } catch {}
         }, 2500)
         return () => {
           alive = false
           clearInterval(timer)
         }
-      }, [working])
+      }, [working, applyList])
 
       // toast auto dismiss
       useEffect(() => {
-        if (!toast) return undefined
-        const timer = setTimeout(() => setToast(null), 3800)
+        if (!toast || (toast.undo && (undoFocused || archiveBusy))) return undefined
+        const timer = setTimeout(() => setToast(null), toast.undo ? 10000 : 3800)
         return () => clearTimeout(timer)
-      }, [toast])
+      }, [toast, undoFocused, archiveBusy])
 
       // a new record starts reading from the top
       useEffect(() => {
@@ -3189,6 +3257,8 @@ window.__ModuleLoader__.load({
       }, [askOpen])
 
       const items = listData.items
+      const archivedItems = listData.archivedItems
+      const archivedTokens = useMemo(() => new Set(archivedItems.map((item) => item.token)), [archivedItems])
       const total = listData.total || items.length
       const counts = useMemo(() => {
         if (listData.counts && items.length >= total) {
@@ -3209,13 +3279,14 @@ window.__ModuleLoader__.load({
       }, [listData, items, total])
 
       const matched = useMemo(() => {
+        if (filter === 'archived') return archivedItems
         return items.filter((item) => {
           if (filter === 'pending' && !(isPending(item.status) || item.status === 'skipped')) return false
           if (filter === 'ready' && item.status !== 'ready') return false
           if (filter === 'failed' && item.status !== 'failed') return false
           return true
         })
-      }, [items, filter])
+      }, [items, archivedItems, filter])
 
       // 「全部」就是窗口内发现的全部记录（Host 已经按时间窗口过滤过），
       // 不再按条数分页；四个 Tab 只是在同一批记录上收敛。
@@ -3233,13 +3304,12 @@ window.__ModuleLoader__.load({
 
       // when narrowing the list, keep a visible selection
       useEffect(() => {
-        if (!visible.length) return
-        if (!visible.some((item) => item.token === selected)) {
-          setSelected(visible[0].token)
+        if (visible.some((item) => item.token === selected)) return
+        if (filter !== 'all' || !selected || archivedTokens.has(selected)) {
+          setSelected(visible[0]?.token ?? '')
           setMobileDetail(false)
         }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, [filter])
+      }, [filter, selected, visible, archivedTokens])
 
       const selectItem = useCallback((token) => {
         setSelected(token)
@@ -3319,6 +3389,33 @@ window.__ModuleLoader__.load({
         } finally {
           syncingRef.current = false
           setSyncing(false)
+        }
+      }, [pushToast])
+
+      const changeArchive = useCallback(async (token, archived) => {
+        if (archiveBusyRef.current) return
+        archiveBusyRef.current = true
+        setArchiveBusy(true)
+        try {
+          const result = await api('/library/archive', { method: 'POST', body: JSON.stringify({ token, archived }) })
+          if (!result?.ok) throw new Error(result?.error === 'unknown route'
+            ? '请重新加载「收藏出土」插件后再试。'
+            : result?.error || '笔记库同步失败，请重试。')
+          setDetail(null)
+          setAskOpen(false)
+          setAskHits([])
+          setTick((value) => value + 1)
+          setUndoFocused(false)
+          setToast({
+            tone: 'ok',
+            text: archived ? '已移出笔记库，飞书文档已保留' : '已恢复到笔记库',
+            undo: archived ? () => changeArchive(token, false) : undefined,
+          })
+        } catch (archiveError) {
+          pushToast('err', archiveError.message)
+        } finally {
+          archiveBusyRef.current = false
+          setArchiveBusy(false)
         }
       }, [pushToast])
 
@@ -3450,12 +3547,13 @@ window.__ModuleLoader__.load({
               h('b', null, '这次没问出去。'),
               h('span', { className: 'lm-drop-hint' }, askError)))
         }
-        if (askHits.length) {
+        const currentHits = askHits.filter((hit) => !archivedTokens.has(hit.token))
+        if (currentHits.length) {
           return h('div', { className: 'lm-drops' },
             h('div', { className: 'lm-drop-head' },
-              h('span', null, `${askHits.length} 条最相关`),
+              h('span', null, `${currentHits.length} 条最相关`),
               h('span', null, '点击查看')),
-            askHits.map((hit, index) => h('div', {
+            currentHits.map((hit, index) => h('div', {
               key: hit.token,
               className: 'lm-hit',
               role: 'button',
@@ -3483,10 +3581,11 @@ window.__ModuleLoader__.load({
       }
 
       const showEmpty = !items.length && !error
-      const selectedItem = filter === 'all'
-        ? detail?.item?.token === selected ? detail.item : items.find((item) => item.token === selected)
-        : visible.find((item) => item.token === selected)
-      const visibleDetail = selectedItem && detail?.item?.token === selected ? detail : null
+      const selectedItem = visible.find((item) => item.token === selected)
+        ?? (filter === 'all' && !archivedTokens.has(selected) && detail?.item?.token === selected && !detail.item.archived
+          ? detail.item : null)
+      const visibleDetail = selectedItem && detail?.item?.token === selected
+        ? { ...detail, item: { ...detail.item, archived: selectedItem.archived } } : null
       const narrowDetail = mobileDetail && Boolean(selectedItem)
 
       const workbenchHeader = h('header', { className: 'lm-head' },
@@ -3670,7 +3769,7 @@ window.__ModuleLoader__.load({
                     target?.focus()
                   })
                 },
-              }, entry.label, h('span', { className: 'lm-tab-count' }, String(counts[entry.id] ?? 0)))))),
+              }, entry.label, h('span', { className: 'lm-tab-count' }, String(entry.id === 'archived' ? archivedItems.length : counts[entry.id] ?? 0)))))),
           h('div', { className: 'lm-list-scroll', ref: listRef },
             !state && !items.length
               ? h(SkeletonList)
@@ -3697,7 +3796,9 @@ window.__ModuleLoader__.load({
                       onClick: () => setTick((value) => value + 1),
                     }, h(IconRefresh, { size: 14 }), '重试'),
                   })
-                  : showEmpty
+                  : filter === 'archived'
+                    ? h(EmptyState, { title: '还没有移出的笔记' })
+                    : showEmpty
                     ? h(EmptyState, {
                       title: '还没有笔记',
                       desc: '从「抖音收藏」整理视频，或同步飞书妙记。',
@@ -3745,9 +3846,11 @@ window.__ModuleLoader__.load({
           onBack: () => setMobileDetail(false),
           onCopyTranscript: copyTranscript,
           onLoadTranscript: loadTranscript,
+          onArchive: changeArchive,
+          archiveBusy,
           scrollRef: detailScrollRef,
         })),
-      toast ? h(Toast, { toast }) : null)
+      toast ? h(Toast, { toast, busy: archiveBusy, onUndoFocus: setUndoFocused }) : null)
     }
 
     // ------------------------------------------------------- send to chat
