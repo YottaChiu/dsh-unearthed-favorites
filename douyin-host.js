@@ -312,6 +312,10 @@ export function createDouyinHost({ dataDir, workDir, settings, runCli, callModel
   return {
     queue,
     readState: () => createDouyinQueue(services, { time }).state(),
+    authStatus: () => cli.authStatus(read()?.account),
+    beginLogin: () => cli.beginLogin(read()?.account),
+    completeLogin: (session) => cli.completeLogin(session, read()?.account),
+    loginImage: cli.loginImage,
     attach: (id, stream) => queue.attach(id, (record) => stageVideo(stream, record, mediaDir, probePath)),
     attachTracks: (input) => queue.attach(input.id, (record) => importDouyinTracks(record, input, {
       dataDir: mediaDir, probePath, ffmpegPath,

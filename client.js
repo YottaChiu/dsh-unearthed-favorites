@@ -157,6 +157,27 @@ window.__ModuleLoader__.load({
 .lm-douyin-row .lm-pill { margin-top: 5px; }
 .lm-douyin-status { color: var(--lm-text-2); font-size: 12px; margin: 4px 0; }
 .lm-douyin-message { margin: 10px 0; }
+.lm-douyin-account { margin: 6px 0 12px; }
+.lm-douyin-login-qr {
+  display: block;
+  width: min(216px, 100%);
+  aspect-ratio: 1;
+  object-fit: contain;
+  margin: 0 auto;
+  padding: 8px;
+  background: #fff;
+  border-radius: 8px;
+}
+.lm-douyin-login-command {
+  box-sizing: border-box;
+  width: 100%;
+  border: 1px solid var(--lm-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--lm-bg);
+  color: inherit;
+  font-family: monospace;
+}
 
 .lm-root {
   --lm-bg: var(--dsw-alias-bg-base, #ffffff);
@@ -2430,6 +2451,138 @@ window.__ModuleLoader__.load({
       h('button', { type: 'submit', className: 'lm-btn', disabled: busy || !changed }, '保存检查设置'))
     }
 
+    const DOUYIN_INSTALL_URL = 'https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md'
+    const DOUYIN_LOGIN_COMMAND = 'douyin-open-cli auth login'
+    const DOUYIN_ACCOUNT_ERRORS = {
+      '请先用抖音 CLI 登录账号': 'required',
+      '请在「抖音账号」中扫码登录': 'required',
+      '找不到 douyin-open-cli，请先安装并扫码登录': 'missing',
+      '当前抖音账号与工作台绑定的账号不同，请切回原账号': 'mismatch',
+    }
+    const DOUYIN_AUTH_LABELS = {
+      authorized: '已授权',
+      renewable: '授权已到期，读取收藏时会尝试续期',
+      required: '需要扫码授权',
+      mismatch: '请用工作台原来绑定的账号扫码',
+      missing: '运行 DSH 的设备未安装抖音 CLI',
+      error: '暂时无法读取授权状态',
+      legacy: '在页面扫码前，需要重新加载插件',
+    }
+    const DOUYIN_LOGIN_LABELS = {
+      starting: '正在获取二维码…',
+      pending: '用手机抖音的「扫一扫」扫码，并在手机上确认授权。',
+      authorized: '已授权，可以继续检查或加载收藏。',
+      expired: '二维码已过期，请刷新后扫码。',
+      denied: '本次授权未通过，可以重新扫码。',
+      restart: '本次授权已失效，请重新扫码。',
+      ...Object.fromEntries(['required', 'renewable', 'mismatch', 'missing'].map((key) => [key, DOUYIN_AUTH_LABELS[key]])),
+    }
+
+    function DouyinAccount({ status, onStatus, onRefresh }) {
+      const dialog = useRef(null)
+      const command = useRef(null)
+      const [login, setLogin] = useState(null)
+      const [qrError, setQrError] = useState(false)
+      const [copied, setCopied] = useState(false)
+
+      async function authRequest(action, body) {
+        const result = await api('/douyin/auth-' + action, { method: 'POST', body: JSON.stringify(body ?? {}) })
+        if (!result.ok && result.error === 'unknown route') return { status: 'legacy' }
+        if (!result.ok) throw new Error(result.error || '暂时无法完成抖音授权')
+        return result
+      }
+
+      async function begin() {
+        setQrError(false)
+        setLogin({ status: 'starting' })
+        try {
+          const result = await authRequest('begin')
+          if (dialog.current?.open) {
+            setLogin(result)
+            if (DOUYIN_AUTH_LABELS[result.status]) onStatus(result.status)
+          }
+        } catch (error) {
+          if (dialog.current?.open) setLogin({ status: 'failed', error: error.message })
+        }
+      }
+
+      useEffect(() => {
+        if (login?.status !== 'pending') return
+        let active = true
+        const timer = setTimeout(async () => {
+          try {
+            const result = await authRequest('complete', { session: login.session })
+            if (!active || !dialog.current?.open) return
+            setLogin(result)
+            if (DOUYIN_AUTH_LABELS[result.status]) onStatus(result.status)
+          } catch (error) {
+            if (active && dialog.current?.open) setLogin({ status: 'failed', error: error.message })
+          }
+        }, Math.max(250, login.retryAfterMs))
+        return () => { active = false; clearTimeout(timer) }
+      }, [login, onStatus])
+
+      const install = h('a', { href: DOUYIN_INSTALL_URL, target: '_blank', rel: 'noreferrer' }, '安装说明')
+      const button = (label, onClick, primary = false) => h('button', {
+        type: 'button', className: 'lm-btn' + (primary ? ' lm-btn-primary' : ''), onClick,
+      }, label)
+      const canLogin = ['required', 'renewable', 'mismatch', 'error', 'legacy'].includes(status)
+      const useTerminal = ['legacy', 'failed'].includes(login?.status)
+      async function copyCommand() {
+        try {
+          await navigator.clipboard.writeText(DOUYIN_LOGIN_COMMAND)
+          setCopied(true)
+        } catch {
+          command.current?.focus()
+          command.current?.select()
+        }
+      }
+      return h(React.Fragment, null,
+        h('div', { className: 'lm-douyin-actions lm-douyin-account', role: 'group', 'aria-label': '抖音账号' },
+          h('strong', null, '抖音账号'),
+          h('span', { className: 'lm-douyin-status', role: 'status' }, DOUYIN_AUTH_LABELS[status] || '正在读取授权状态…'),
+          canLogin ? h('button', {
+            type: 'button', className: 'lm-btn lm-btn-primary', 'aria-haspopup': 'dialog',
+            onClick: () => {
+              dialog.current.showModal()
+              if (status === 'legacy') setLogin({ status: 'legacy' })
+              else void begin()
+            },
+          }, status === 'legacy' ? '用终端扫码' : ['renewable', 'mismatch'].includes(status) ? '重新扫码' : '扫码登录') : null,
+          status === 'missing' ? install : null,
+          ['error', 'missing'].includes(status) ? button('刷新状态', onRefresh) : null),
+        h('dialog', {
+          ref: dialog, className: 'lm-model-settings-dialog', 'aria-label': '抖音扫码登录',
+          onClose: () => { setLogin(null); setQrError(false); setCopied(false) },
+        }, h('h2', null, '抖音扫码登录'),
+        login ? h('div', { className: 'lm-model-settings-panel' },
+          login.error || DOUYIN_LOGIN_LABELS[login.status]
+            ? h('p', { role: login.error ? 'alert' : 'status' }, login.error || DOUYIN_LOGIN_LABELS[login.status]) : null,
+          useTerminal ? h(React.Fragment, null,
+            h('p', null, '在运行 DSH 的电脑上打开终端，运行下面的命令，再用手机抖音扫码。'),
+            h('input', {
+              ref: command, className: 'lm-douyin-login-command', 'aria-label': '终端登录命令',
+              value: DOUYIN_LOGIN_COMMAND, readOnly: true, onFocus: (event) => event.target.select(),
+            }),
+            copied ? h('p', { role: 'status' }, '已复制命令') : null) : null,
+          login.status === 'pending' && !qrError ? h('img', {
+            key: login.session,
+            className: 'lm-douyin-login-qr', alt: '抖音登录二维码',
+            src: `${API}/douyin/auth-qr?session=${encodeURIComponent(login.session)}`,
+            onError: () => setQrError(true),
+          }) : null,
+          login.status === 'pending' && qrError ? h('p', { role: 'alert' }, '二维码图片未能加载，可以重试。') : null,
+          login.status === 'pending' ? h('p', { className: 'lm-douyin-status' }, '请使用收藏视频的那个抖音账号。') : null,
+          login.status === 'missing' ? install : null,
+          h('div', { className: 'lm-model-settings-actions' },
+            button(login.status === 'authorized' ? '完成' : '关闭', () => dialog.current.close()),
+            useTerminal ? button('复制命令', copyCommand, login.status === 'legacy') : null,
+            qrError && login.status === 'pending' ? button('重新加载二维码', () => setQrError(false), true) : null,
+            ['expired', 'restart'].includes(login.status) ? button('刷新二维码', begin, true) : null,
+            ['failed', 'denied', 'mismatch', 'required', 'renewable'].includes(login.status)
+              ? button('重新扫码', begin, true) : null)) : null))
+    }
+
     function DouyinPanel({ rev, history, onHistoryChange }) {
       const [state, setState] = useState(null)
       const [busy, setBusy] = useState(false)
@@ -2444,6 +2597,27 @@ window.__ModuleLoader__.load({
       const [showIgnored, setShowIgnored] = useState(false)
       const [historyCount, setHistoryCount] = useState(null)
       const [version, refresh] = useState(0)
+      const [authStatus, setAuthStatus] = useState('')
+      const refreshStatus = useCallback(() => refresh((value) => value + 1), [])
+      const onAuthStatus = useCallback((next) => {
+        setAuthStatus(next)
+        if (next === 'authorized') setStatus('')
+        refreshStatus()
+      }, [refreshStatus])
+      useEffect(() => {
+        let active = true
+        const load = async () => {
+          try {
+            const result = await api('/douyin/auth-status')
+            if (active) setAuthStatus(result.ok ? result.status : result.error === 'unknown route' ? 'legacy' : 'error')
+          } catch {
+            if (active) setAuthStatus('error')
+          }
+        }
+        void load()
+        const timer = setInterval(load, 30_000)
+        return () => { active = false; clearInterval(timer) }
+      }, [version, state?.authError])
       useEffect(() => {
         let active = true
         const load = () => api('/douyin/state').then((result) => {
@@ -2539,6 +2713,10 @@ window.__ModuleLoader__.load({
       }
 
       const toggleChannel = (channel, enabled) => request('channels', { ...state.channels, [channel]: enabled })
+      const accountError = DOUYIN_ACCOUNT_ERRORS[status] || DOUYIN_ACCOUNT_ERRORS[state?.error]
+      const accountStatus = ['', 'error'].includes(authStatus) && accountError ? accountError : authStatus
+      const panelMessage = (!DOUYIN_ACCOUNT_ERRORS[status] && status)
+        || (!history && !state?.authError && !DOUYIN_ACCOUNT_ERRORS[state?.error] && state?.error)
       const edge = state?.edge
       const managedStatus = edge?.gate === 'login' ? '需要登录抖音'
         : edge?.gate === 'verification' ? '需要完成抖音验证'
@@ -2569,6 +2747,7 @@ window.__ModuleLoader__.load({
                   onChange: (event) => toggleChannel(channel, event.target.checked),
                 }), label))) : null,
             h('div', { className: 'lm-douyin-actions', role: 'group', 'aria-label': 'Edge 助手' },
+              h('span', null, 'Edge 助手'),
               h('span', { className: 'lm-douyin-status' }, edgeStatus),
               edge?.supported ? button(edge.managed ? '重新配对专用 Edge' : '设置专用 Edge', () => request('edge-setup'), busy || edge.busy)
                 : button(edge?.paired ? '重新配对 Edge' : '配对 Edge', () => request('edge-pair'), busy || !state),
@@ -2606,6 +2785,7 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'lm-btn', 'aria-pressed': history, disabled: busy,
               onClick: () => onHistoryChange(true) }, '旧收藏')),
           history ? null : button('立即检查', () => request('check'))),
+        h(DouyinAccount, { status: accountStatus, onStatus: onAuthStatus, onRefresh: refreshStatus }),
         history ? h('form', {
           className: 'lm-douyin-actions',
           onSubmit: (event) => {
@@ -2633,7 +2813,7 @@ window.__ModuleLoader__.load({
         state?.notificationError ? h('p', { className: 'lm-douyin-message', role: 'status' }, state.notificationError) : null,
         candidates.length ? h('div', { className: 'lm-douyin-actions', 'aria-label': '选择作品' }, candidates.map((item) =>
           h('button', { key: item.id, type: 'button', className: 'lm-btn', disabled: busy, onClick: () => process(item.url) }, item.title))) : null),
-        status || (!history && state?.error) ? h('p', { className: 'lm-douyin-message', role: 'status' }, status || state.error) : null,
+        panelMessage ? h('p', { className: 'lm-douyin-message', role: 'status' }, panelMessage) : null,
         state ? h('div', { className: 'lm-douyin-actions lm-douyin-select', role: 'group', 'aria-label': '批量整理' },
           h('label', null, h('input', {
             type: 'checkbox', checked: allSelected, disabled: busy || !eligible.length,

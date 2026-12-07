@@ -17,7 +17,7 @@
    link:/你的目录/dsh-unearthed-favorites
    ```
 
-**想读取抖音收藏列表？** 还需要安装抖音开放平台的 `douyin-open-cli`，在终端运行 `douyin-open-cli auth login`，用收藏视频的那个抖音账号扫码。只整理飞书会议的话，可以跳过这一步。 [抖音命令行工具安装说明](https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md)
+**想读取抖音收藏列表？** 在运行 DSH 的设备上安装抖音开放平台的 `douyin-open-cli`，再到「收藏出土 → 抖音收藏」点击「扫码登录」，用收藏视频的那个抖音账号扫码。也可以在运行 DSH 的设备上通过 `douyin-open-cli auth login` 登录。只整理飞书会议的话，可以跳过这一步。 [抖音命令行工具安装说明](https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md)
 
 ## 整理第一条抖音收藏
 

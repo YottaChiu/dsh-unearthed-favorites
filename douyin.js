@@ -63,7 +63,7 @@ const EDGE_ERRORS = {
 export function createDouyinQueue(services, { time = '05:20' } = {}) {
   let data = services.read() ?? { items: {}, enabled: false, since: 0, lastScheduled: 0 }
   let schedule = { mode: 'daily', time, intervalMinutes: 60, ...data.schedule }
-  let clockError = ''
+  let clockError
   let checking = null
   let loadingRecent = null
   let worker = null
@@ -91,7 +91,9 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
     if (!services.account) return
     const account = await services.account()
     assertOpen()
-    if (data.account && account !== data.account) throw new Error('当前抖音账号与工作台绑定的账号不同，请切回原账号')
+    if (data.account && account !== data.account) {
+      throw Object.assign(new Error('当前抖音账号与工作台绑定的账号不同，请切回原账号'), { douyinAuthRequired: true })
+    }
     if (!data.account) {
       data.account = account
       save()
@@ -141,13 +143,13 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
         data.lastScheduled = Math.max(data.lastScheduled ?? 0, slot || scheduledSlot(Math.floor(max / 1000), schedule.time))
       }
       lastFailure = null
-      clockError = ''
+      clockError = undefined
       save()
       pump()
       return { ok: true, baseline, found: seen.size, added,
         candidates: state().items.filter((item) => item.status === 'candidate' && item.source !== 'history').slice(0, 20) }
     })().catch((error) => {
-      clockError = error.message
+      clockError = error
       if (!closed) {
         services.notify?.()
         pump()
@@ -458,7 +460,8 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
 
   function state() {
     return {
-      enabled: Boolean(data.enabled), ...schedule, lastCheck: Math.floor((data.since ?? 0) / 1000), lastScheduled: data.lastScheduled, error: clockError,
+      enabled: Boolean(data.enabled), ...schedule, lastCheck: Math.floor((data.since ?? 0) / 1000), lastScheduled: data.lastScheduled,
+      error: clockError?.message ?? '', authError: clockError?.douyinAuthRequired === true,
       channels: channels(),
       historyCount: data.historyCount ?? 30,
       moreHistory: data.historyCursor !== '0',

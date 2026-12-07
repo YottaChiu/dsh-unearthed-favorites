@@ -2667,6 +2667,26 @@ export function apply(ctx, config = {}) {
               },
             })
           }
+          if (req.method === 'GET' && action === 'auth-status') {
+            return sendJson(res, 200, { ok: true, ...(await getVideoHost().authStatus()) })
+          }
+          if (req.method === 'GET' && action === 'auth-qr') {
+            const image = lockHeld && await getVideoHost().loginImage(url.searchParams.get('session'))
+            if (!image) return sendJson(res, 404, { ok: false, error: '登录二维码已失效' })
+            res.writeHead(200, {
+              'content-type': 'image/png',
+              'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+              'content-length': image.length,
+            })
+            return res.end(image)
+          }
+          if (req.method === 'POST' && (action === 'auth-begin' || action === 'auth-complete')) {
+            const host = videoWriter()
+            const auth = action === 'auth-begin' ? await host.beginLogin()
+              : await host.completeLogin((await readBody(req)).session)
+            return sendJson(res, 200, { ok: true, ...auth })
+          }
           if (req.method === 'POST' && ['edge-pair', 'edge-unpair', 'edge-setup', 'edge-open', 'edge-close'].includes(action)) {
             const host = videoWriter()
             const bridge = startEdgeBridge()

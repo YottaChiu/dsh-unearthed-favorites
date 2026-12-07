@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process'
-import { createReadStream, createWriteStream, existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rename, rm, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { constants, createReadStream, createWriteStream, existsSync } from 'node:fs'
+import { mkdir, mkdtemp, open, rename, rm, stat } from 'node:fs/promises'
+import { isAbsolute, join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
@@ -208,28 +209,167 @@ export async function downloadDouyinVideo(record, dataDir, probePath) {
   }
 }
 
-export function createDouyinCli(path) {
+const QR_LIMIT = 1024 * 1024
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+const LOGIN_REQUIRED = '请在「抖音账号」中扫码登录'
+
+function parseLoginOutput(output) {
+  const start = output.lastIndexOf('\n{')
+  return parseDouyinJson(start < 0 ? output : output.slice(start + 1))
+}
+
+export function createDouyinCli(path, { now = Date.now } = {}) {
+  let loginRequest
+  let login
+  let credential
+  let rejectedCredential
+
   const run = async (args) => {
     try {
       return (await execute(path, args, { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 })).stdout
     } catch (error) {
-      if (error.code === 'ENOENT') throw new Error('找不到 douyin-open-cli，请先安装并扫码登录')
+      if (error.code === 'ENOENT') {
+        throw Object.assign(new Error('找不到 douyin-open-cli，请先安装并扫码登录'), { cliMissing: true })
+      }
       if (error.stdout) return error.stdout
       throw new Error('抖音 CLI 请求失败或超时')
     }
   }
+
+  async function readStatus() {
+    const result = parseDouyinJson(await run(['auth', 'status']))
+    if (!result.ok || !result.data) throw new Error('无法读取抖音 CLI 登录状态，请稍后重试')
+    const data = result.data
+    const renewable = ['expired', 'token_expired'].includes(data.credential_status)
+      || data.reauthorization_reason === 'token_expired'
+    credential = JSON.stringify([data.open_id, data.expires_at, data.credential_status, data.reauthorization_reason])
+    const status = !data.open_id || credential === rejectedCredential ? 'required'
+      : data.logged_in ? 'authorized' : renewable ? 'renewable' : 'required'
+    return { status, account: data.open_id }
+  }
+
+  async function authStatus(boundAccount) {
+    try {
+      const { status, account } = await readStatus()
+      return { status: account && boundAccount && account !== boundAccount ? 'mismatch' : status }
+    } catch (error) {
+      if (error.cliMissing) return { status: 'missing' }
+      throw error
+    }
+  }
+
+  async function business(args) {
+    const priorCredential = credential
+    const output = await run(args)
+    const result = parseDouyinJson(output)
+    if (result.error?.code === 'AUTH_REQUIRED') {
+      rejectedCredential = priorCredential
+      throw Object.assign(new Error(LOGIN_REQUIRED), { douyinAuthRequired: true })
+    }
+    if (result.error?.code === 'AUTH_REFRESH_FAILED') {
+      throw new Error('抖音授权续期失败，请稍后重试')
+    }
+    if (result.ok && rejectedCredential === priorCredential) rejectedCredential = undefined
+    return { output, result }
+  }
+
+  function pendingLogin() {
+    return { status: 'pending', session: login.session, expiresAt: login.expiresAt,
+      retryAfterMs: Math.max(0, Math.min(login.nextCheck, login.expiresAt) - now()) }
+  }
+
+  function runLogin(action) {
+    if (!loginRequest) loginRequest = action().finally(() => { loginRequest = undefined })
+    return loginRequest
+  }
+
+  function loginError(result) {
+    if (['AUTH_EXPIRED', 'AUTH_NO_PENDING'].includes(result.error?.code)) return 'expired'
+    if (result.error?.code === 'AUTH_DENIED') return 'denied'
+    if (['AUTH_DEVICE_CHANGED', 'AUTH_PENDING_CONFLICT'].includes(result.error?.code)) return 'restart'
+    throw new Error('抖音扫码授权暂未完成，请稍后重试')
+  }
+
+  async function finishLogin(boundAccount) {
+    rejectedCredential = undefined
+    return authStatus(boundAccount)
+  }
+
   return {
+    authStatus,
     async account() {
-      const result = parseDouyinJson(await run(['auth', 'status']))
-      const data = result.data
-      if (!result.ok || !data?.open_id || (!data.logged_in && data.credential_status !== 'token_expired')) {
-        throw new Error('请先用抖音 CLI 登录账号')
-      }
-      return data.open_id
+      const { status, account } = await readStatus()
+      if (status === 'required') throw Object.assign(new Error(LOGIN_REQUIRED), { douyinAuthRequired: true })
+      return account
     },
-    favorites: ({ min, max, count }) => run(['user', 'favorites', '--min-time', min, '--max-time', max, '--count', String(count)]),
+    beginLogin(boundAccount) {
+      return runLogin(async () => {
+        if (login?.qrPath && login.expiresAt > now()) return pendingLogin()
+        const current = await authStatus(boundAccount)
+        if (current.status === 'missing' || current.status === 'authorized') return current
+        const force = login?.result?.status === 'restart' || current.status === 'mismatch'
+          || (current.status === 'required' && rejectedCredential === credential)
+        const result = parseLoginOutput(await run(['auth', 'login', '--begin', ...(force ? ['--force'] : [])]))
+        if (result.ok && result.data?.status === 'success') return finishLogin(boundAccount)
+        if (!result.ok) {
+          const status = loginError(result)
+          login = { result: { status } }
+          return login.result
+        }
+        const data = result.data
+        const expiresAt = Date.parse(data?.expires_at)
+        if (data?.status !== 'pending' || !isAbsolute(data.qr_image_path ?? '') || !Number.isFinite(expiresAt)) {
+          throw new Error('抖音 CLI 未返回可用的登录二维码')
+        }
+        if (expiresAt <= now()) return { status: 'expired' }
+        login = { session: randomUUID(), qrPath: data.qr_image_path, expiresAt,
+          nextCheck: now() + Math.max(1000, (Number(data.retry_after_seconds) || 2) * 1000) }
+        return pendingLogin()
+      })
+    },
+    completeLogin(session, boundAccount) {
+      if (!login || typeof session !== 'string' || session !== login.session) return { status: 'expired' }
+      return runLogin(async () => {
+        if (login.result) return login.result
+        if (login.expiresAt <= now()) {
+          login.qrPath = undefined
+          return { status: 'expired' }
+        }
+        if (now() < login.nextCheck) return pendingLogin()
+        login.nextCheck = now() + 2000
+        const result = parseLoginOutput(await run(['auth', 'login', '--complete']))
+        if (result.ok && result.data?.status === 'pending') {
+          login.nextCheck = now() + Math.max(1000, (Number(result.data.retry_after_seconds) || 2) * 1000)
+          return pendingLogin()
+        }
+        login.result = result.ok && result.data?.status === 'success'
+          ? await finishLogin(boundAccount) : { status: loginError(result) }
+        login.qrPath = undefined
+        return login.result
+      })
+    },
+    async loginImage(session) {
+      if (!login?.qrPath || session !== login.session || login.expiresAt <= now()) return null
+      const file = await open(login.qrPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+        .catch(() => null)
+      if (!file) return null
+      try {
+        const info = await file.stat()
+        if (!info.isFile() || info.size > QR_LIMIT) return null
+        const bytes = Buffer.alloc(info.size)
+        const { bytesRead } = await file.read(bytes)
+        return bytesRead === bytes.length && bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
+          && session === login.session && login.qrPath && login.expiresAt > now() ? bytes : null
+      } finally {
+        await file.close()
+      }
+    },
+    async favorites({ min, max, count }) {
+      const { output } = await business(['user', 'favorites', '--min-time', min, '--max-time', max, '--count', String(count)])
+      return output
+    },
     async text(record) {
-      const result = parseDouyinJson(await run(['video', 'text', '--video-id', record.id]))
+      const { result } = await business(['video', 'text', '--video-id', record.id])
       if (!result.ok) return ''
       return result.data?.data?.high_quality_text ?? result.data?.high_quality_text ?? ''
     },
