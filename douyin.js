@@ -26,6 +26,11 @@ const canonicalUrl = (id, type = 'video') => `https://www.douyin.com/${type}/${i
 const untitled = '暂无标题'
 const originalTitle = (record) => record.title === '抖音作品' ? '' : record.title
 const displayTitle = (record) => record.customTitle || originalTitle(record) || record.autoTitle
+const intendedMinuteTitle = (record) => record.customTitle || record.autoTitle
+const canCheckTranscript = (record) => Boolean(record.minuteToken && !record.pendingWrite && !record.contentKind
+  && ['transcribing', 'failed'].includes(record.status))
+const minuteTitlePending = (record) => Boolean(record.minuteToken && intendedMinuteTitle(record)
+  && intendedMinuteTitle(record) !== record.minuteTitleSynced)
 
 export function parseFavorites(raw) {
   const result = parseDouyinJson(raw)
@@ -66,6 +71,8 @@ function publicItem(record) {
   const title = displayTitle(record)
   return { id, title: title || untitled, untitled: !title, url, status, error, minuteUrl, addedAt, source,
     ...(status === 'ready' ? { noteUrl, transcriptUrl: record.transcriptDocUrl, modelInfo: record.modelInfo } : {}),
+    canCheckTranscript: canCheckTranscript(record), minuteTitlePending: minuteTitlePending(record),
+    minuteTitleError: record.minuteTitleError,
     pendingWrite: status === 'confirm' ? record.pendingWrite : undefined }
 }
 
@@ -88,6 +95,8 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
   let lastFailure = null
   let closed = false
   const attaching = new Set()
+  const transcriptReads = new Map()
+  const titleWrites = new Map()
   data.notifications ??= {}
   const channels = () => ({ dsh: true, feishu: false, ...data.notifications.channels })
 
@@ -237,10 +246,75 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
     }
   }
 
+  function readTranscript(record) {
+    if (transcriptReads.has(record.id)) return transcriptReads.get(record.id)
+    const result = Promise.resolve().then(async () => {
+      const now = services.now()
+      const started = record.status === 'failed' ? now : record.transcriptionStartedAt || now
+      update(record, { status: 'transcribing', transcriptionStartedAt: started,
+        ...(record.status === 'failed' ? { error: '' } : {}) })
+      try {
+        const text = await services.transcript(record)
+        if (text) {
+          update(record, { text, contentKind: '飞书逐字稿', status: 'queued', nextAt: 0 })
+          return true
+        }
+        if (services.now() - started >= 6 * 3_600_000) throw new Error('等待逐字稿超时，可检查已有妙记的转写')
+        update(record, { nextAt: services.now() + RETRY_TRANSCRIPT })
+      } catch (error) {
+        if (!closed) update(record, { status: 'failed', error: error.message })
+      }
+      return false
+    }).finally(() => { transcriptReads.delete(record.id) })
+    transcriptReads.set(record.id, result)
+    return result
+  }
+
+  async function checkTranscript(query) {
+    const term = String(query ?? '').trim().slice(0, 1000).toLowerCase()
+    if (!term) throw new Error('请指定收藏标题、抖音链接、妙记链接或作品 ID')
+    const records = Object.values(data.items)
+    const exact = Object.hasOwn(data.items, term) ? [data.items[term]] : records.filter((record) => [record.url, record.minuteUrl, displayTitle(record)]
+      .some((value) => value?.toLowerCase() === term))
+    const matches = exact.length ? exact : records.filter((record) => canCheckTranscript(record)
+      && displayTitle(record)?.toLowerCase().includes(term))
+    if (matches.length > 1) return { ok: true, candidates: matches.slice(0, 10).map(publicItem) }
+    const [record] = matches
+    if (!record) return { ok: false, error: '没有找到这条收藏的转写任务' }
+    if (!canCheckTranscript(record)) {
+      if (record.contentKind === '飞书逐字稿') return { ok: true, transcriptReady: true, item: publicItem(record) }
+      return { ok: false, error: '这条收藏当前没有可检查的转写任务' }
+    }
+    const transcriptReady = await readTranscript(record)
+    if (transcriptReady) pump()
+    if (record.status === 'failed') return { ok: false, error: record.error, item: publicItem(record) }
+    return { ok: true, transcriptReady, item: publicItem(record) }
+  }
+
+  function syncTitle(record, { retry = false } = {}) {
+    if (titleWrites.has(record.id)) return titleWrites.get(record.id)
+    if (!services.syncMinuteTitle || !minuteTitlePending(record) || (!retry && record.minuteTitleError)) return
+    const result = Promise.resolve().then(async () => {
+      while (!closed && minuteTitlePending(record)) {
+        const title = intendedMinuteTitle(record)
+        try {
+          await services.syncMinuteTitle(record, title)
+          if (!closed) update(record, { minuteTitleSynced: title, minuteTitleError: undefined })
+        } catch (error) {
+          if (closed) return
+          update(record, { minuteTitleSynced: undefined, minuteTitleError: error.message || '飞书未确认标题更新' })
+          if (title === intendedMinuteTitle(record)) return
+        }
+      }
+    }).finally(() => { titleWrites.delete(record.id) })
+    titleWrites.set(record.id, result)
+    return result
+  }
+
   async function handle(record) {
     try {
       await verifyAccount()
-      if (!record.noteMd && !record.noteDraft && !record.contentKind && !record.file && !record.fileToken) {
+      if (!record.noteMd && !record.noteDraft && !record.contentKind && !record.file && !record.fileToken && !record.minuteToken) {
         update(record, { status: 'text' })
         const text = record.text || await services.text(record)
         if (typeof text === 'string' && text.trim()) update(record, { text: text.trim(), contentKind: '作品文本' })
@@ -255,26 +329,19 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
         }
       }
       if (!record.noteMd && !record.noteDraft && !record.contentKind) {
-        if (!record.fileToken) {
+        if (!record.fileToken && !record.minuteToken) {
           if (!services.fileExists?.(record.file) && services.fileExists) {
             update(record, { status: 'needs_video', file: '', error: '本地视频已找不到，可以重新补充' })
             return
           }
-          await writeStep(record, 'uploading', () => services.upload(record), (fileToken) => ({ fileToken }))
+          await writeStep(record, 'uploading', () => services.upload(record, displayTitle(record)), (fileToken) => ({ fileToken }))
         }
         if (!record.minuteToken) {
           await writeStep(record, 'submitting', () => services.submit(record), ({ token, url }) => ({ minuteToken: token, minuteUrl: url }))
         }
-        update(record, { status: 'transcribing', transcriptionStartedAt: record.transcriptionStartedAt || services.now() })
-        const text = await services.transcript(record)
-        if (!text) {
-          if (services.now() - record.transcriptionStartedAt >= 6 * 3_600_000) {
-            throw new Error('等待逐字稿超时，已有妙记，重试会继续查询转写')
-          }
-          update(record, { nextAt: services.now() + RETRY_TRANSCRIPT })
-          return
-        }
-        update(record, { text, contentKind: '飞书逐字稿' })
+        const transcriptReady = await readTranscript(record)
+        await syncTitle(record)
+        if (!transcriptReady) return
       }
       if (!record.noteMd && !record.noteDraft) {
         update(record, { status: 'summarizing' })
@@ -291,6 +358,7 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
       if (!record.deliveryTitle && !record.noteToken && !record.transcriptDocToken) {
         update(record, { deliveryTitle: displayTitle(record) || untitled })
       }
+      await syncTitle(record)
       if (record.noteDraft && !record.transcriptDocToken) {
         await writeStep(record, 'publishing', () => services.publishTranscript(record), ({ token, url }) => ({
           transcriptDocToken: token, transcriptDocUrl: url,
@@ -437,11 +505,18 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
     return state()
   }
 
-  function rename(id, title) {
+  async function rename(id, title) {
     const [record] = selectedRecords([id])
     const customTitle = typeof title === 'string' ? title.trim() : ''
     if (!customTitle || customTitle.length > 240 || /[\r\n]/.test(customTitle)) throw new Error('请输入 1 到 240 字的单行标题')
-    update(record, { customTitle })
+    update(record, { customTitle, ...(record.customTitle !== customTitle ? { minuteTitleError: undefined } : {}) })
+    await syncTitle(record, { retry: true })
+    return publicItem(record)
+  }
+
+  async function retryMinuteTitle(id) {
+    const [record] = selectedRecords([id])
+    await syncTitle(record, { retry: true })
     return publicItem(record)
   }
 
@@ -560,7 +635,8 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
   }
 
   return {
-    state, enable, configureSchedule, check, tick, process, select, setIgnored, loadRecent, configureTitles, rename, suggestTitle,
+    state, enable, configureSchedule, check, checkTranscript, tick, process, select, setIgnored, loadRecent, configureTitles,
+    rename, retryMinuteTitle, suggestTitle,
     notificationState, configureNotifications, saveBatch, item: (id) => data.items[id] && publicItem(data.items[id]),
     attach, reconcile, nextEdgeTask, edgeState, failEdgeTask,
     minuteTokens: () => new Set(Object.values(data.items).map((item) => item.minuteToken).filter(Boolean)),

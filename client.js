@@ -2322,8 +2322,8 @@ window.__ModuleLoader__.load({
     const DOUYIN_STATUS = {
       candidate: '待选', ignored: '已忽略',
       queued: '待处理', text: '正在读取作品文本', downloading: '正在获取视频',
-      uploading: '正在上传飞书', submitting: '正在提交妙记', transcribing: '等待飞书转写',
-      summarizing: '正在整理笔记', publishing: '正在写入飞书笔记', ready: '已整理',
+      uploading: '正在上传飞书', submitting: '正在提交妙记', transcribing: '等待获取逐字稿',
+      summarizing: '正在生成纪要', publishing: '正在写入飞书笔记', ready: '已整理',
       needs_video: '需补充视频', failed: '处理失败', confirm: '待核对飞书写入结果',
     }
 
@@ -2692,7 +2692,7 @@ window.__ModuleLoader__.load({
       async function request(action, body, file) {
         if (busy) return
         setBusy(true)
-        setStatus('')
+        setStatus(action === 'check-transcript' ? '正在检查逐字稿…' : '')
         try {
           const result = await api(`/douyin/${action}`, file ? {
             method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file,
@@ -2710,10 +2710,16 @@ window.__ModuleLoader__.load({
           if (action === 'suggest-title') {
             setEditingTitle((previous) => previous?.id === body.id ? { ...previous, value: result.title } : previous)
           }
-          if (action === 'rename') {
-            setEditingTitle(null)
+          if (['rename', 'retry-minute-title', 'check-transcript'].includes(action)) {
             setState((previous) => ({ ...previous, items: previous.items.map((item) => item.id === body.id ? result.item : item) }))
-            setStatus('已保存标题')
+            if (action === 'rename') setEditingTitle(null)
+            if (action === 'check-transcript') {
+              setStatus(result.transcriptReady ? '已取得逐字稿，继续整理。' : '还未取到逐字稿，会自动再查。')
+            } else if (result.item.minuteTitleError) {
+              setStatus('收藏标题已保存，妙记标题同步失败。')
+            } else {
+              setStatus(result.item.minuteTitlePending || !result.item.minuteUrl ? '已保存标题' : '已同步妙记标题')
+            }
           }
           if (action === 'channels') {
             setState((previous) => ({ ...previous, channels: result.channels }))
@@ -2915,7 +2921,8 @@ window.__ModuleLoader__.load({
             item.untitled ? h('span', { className: 'lm-douyin-status' }, item.id) : null,
             h('div', null, h('span', { className: 'lm-pill',
               'data-tone': item.status === 'ready' ? 'ok' : item.status === 'candidate' ? 'warn' : item.status === 'failed' ? 'err' : 'muted' },
-            DOUYIN_STATUS[item.status]), item.error ? h('span', { className: 'lm-douyin-status' }, ` · ${item.error}`) : null)),
+            DOUYIN_STATUS[item.status]), item.error ? h('span', { className: 'lm-douyin-status' }, ` · ${item.error}`) : null),
+            item.minuteTitleError ? h('div', { className: 'lm-douyin-status' }, `妙记标题同步失败：${item.minuteTitleError}`) : null),
           editingTitle?.id === item.id ? h('form', {
             className: 'lm-douyin-form',
             onSubmit: (event) => {
@@ -2932,9 +2939,12 @@ window.__ModuleLoader__.load({
           item.status === 'candidate' ? button('整理', () => submitSelection([item.id])) : null,
           item.status === 'candidate' ? button('忽略', () => request('ignore', { ids: [item.id] })) : null,
           item.status === 'ignored' ? button('恢复待选', () => request('restore', { ids: [item.id] })) : null,
+          item.canCheckTranscript ? button('检查转写', () => request('check-transcript', { id: item.id })) : null,
+          item.minuteTitlePending ? button(item.minuteTitleError ? '重试同步标题' : '同步妙记标题',
+            () => request('retry-minute-title', { id: item.id })) : null,
           item.minuteUrl ? h('a', { className: 'lm-btn', href: item.minuteUrl, target: '_blank', rel: 'noreferrer' }, '打开妙记') : null,
           item.noteUrl ? h('a', { className: 'lm-btn lm-btn-outline', href: item.noteUrl, target: '_blank', rel: 'noreferrer' }, '打开飞书笔记') : null,
-          ['failed', 'needs_video'].includes(item.status) ? button('重试', () => process(item.url)) : null,
+          ['failed', 'needs_video'].includes(item.status) && !item.canCheckTranscript ? button('重试', () => process(item.url)) : null,
           item.status === 'confirm' && reconciling !== item.id ? button('核对结果', () => { setReconciling(item.id); setExisting('') }) : null,
           item.status === 'confirm' && reconciling === item.id ? h('form', {
             className: 'lm-douyin-form',

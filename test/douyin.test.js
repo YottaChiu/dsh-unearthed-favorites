@@ -28,7 +28,8 @@ test('the workspace lists, searches and reads completed Douyin notes from Feishu
   const markdown = '# 第一个视频 · 视频笔记\n\n生成模型 previous-provider / previous-model · 推理档位 high\n\n**一句话总结**\n已整理内容\n\n## 原文摘录\n正文'
   await writeFile(join(dir, 'douyin.json'), JSON.stringify({
     items: {
-      [first.id]: { ...first, status: 'ready', addedAt: 1790000000000, noteUrl, minuteUrl },
+      [first.id]: { ...first, status: 'ready', addedAt: 1790000000000, noteUrl, minuteUrl,
+        minuteToken: 'DouyinMinute', contentKind: '飞书逐字稿', customTitle: first.title },
       [second.id]: { ...second, status: 'needs_video', addedAt: 1790000000001 },
     },
   }))
@@ -70,6 +71,10 @@ elif [ "$1 $2 $3 $4" = 'docs +update --doc ${indexToken}' ]; then
     shift
   done
   printf '%s\\n' '{"ok":true,"data":{"document":{}}}'
+elif [ "$*" = 'minutes minutes get --as user --minute-token DouyinMinute --format json' ]; then
+  printf '%s\\n' '{"ok":true,"data":{"minute":{"token":"DouyinMinute","title":"抖音视频"}}}'
+elif [ "$*" = 'minutes +update --as user --minute-token DouyinMinute --topic ${first.title} --format json' ]; then
+  printf '%s\\n' '{"ok":true,"data":{"minute_token":"DouyinMinute","topic":"${first.title}"}}'
 else
   exit 1
 fi
@@ -140,6 +145,8 @@ fi
   assert.equal(reset.effective.reasoningEffort, 'low')
   assert.equal((await request('/item?token=' + encodeURIComponent(item.token))).modelInfo.model, 'previous-model')
   assert.equal((await request('/douyin/state')).autoGenerateTitle, false)
+  assert.equal((await request('/douyin/check-transcript', { id: first.id })).transcriptReady, true)
+  assert.equal((await request('/douyin/retry-minute-title', { id: first.id })).item.minuteTitlePending, false)
   assert.deepEqual(await request('/douyin/title-settings', { autoGenerateTitle: true }), { ok: true, autoGenerateTitle: true })
   assert.equal((await request('/douyin/rename', { id: second.id, title: '手动标题' })).item.title, '手动标题')
   const savedDouyin = JSON.parse(await readFile(join(dir, 'douyin.json'), 'utf8'))
@@ -542,6 +549,60 @@ test('after transcribing starts, a restarted queue reads the existing minute', a
   assert.equal(restored.state().items[0].status, 'ready')
 })
 
+test('checking an existing transcript bypasses the timer and shares any in-flight read', async () => {
+  let reads = 0
+  let finish
+  const f = fixture({
+    read: () => ({ items: {
+      [first.id]: { ...first, status: 'transcribing', minuteToken: 'minute', nextAt: Infinity },
+      [second.id]: { ...second, status: 'transcribing', minuteToken: 'other', nextAt: Infinity },
+    } }),
+    transcript: async ({ minuteToken }) => {
+      assert.equal(minuteToken, 'minute')
+      reads++
+      return new Promise((resolve) => { finish = resolve })
+    },
+  })
+  assert.equal((await f.queue.checkTranscript('视频')).candidates.length, 2)
+  const byTitle = f.queue.checkTranscript(first.title)
+  const byId = f.queue.checkTranscript(first.id)
+  await new Promise(setImmediate)
+  assert.equal(reads, 1)
+  finish('')
+  assert.equal((await byTitle).transcriptReady, false)
+  assert.equal((await byId).item.status, 'transcribing')
+  const found = f.queue.checkTranscript(first.url)
+  await new Promise(setImmediate)
+  finish('发言人 00:00:03.000\n原文内容')
+  assert.equal((await found).transcriptReady, true)
+  await f.queue.idle()
+  assert.deepEqual(f.sent, [first.id])
+  assert.equal(f.queue.item(first.id).status, 'ready')
+})
+
+test('a failed minute rename keeps the local title and can retry on an existing minute', async () => {
+  let fail = true
+  const calls = []
+  const f = fixture({
+    read: () => ({ items: { [first.id]: { ...first, status: 'ready', minuteToken: 'minute', noteUrl: 'https://example.com/docx/note' } } }),
+    syncMinuteTitle: async ({ minuteToken }, title) => {
+      calls.push([minuteToken, title])
+      if (fail) throw new Error('需要编辑权限')
+    },
+  })
+  const saved = await f.queue.rename(first.id, '我填写的标题')
+  assert.equal(saved.title, '我填写的标题')
+  assert.equal(saved.minuteTitleError, '需要编辑权限')
+  assert.equal(saved.minuteTitlePending, true)
+  assert.equal(saved.status, 'ready')
+  fail = false
+  const synced = await f.queue.retryMinuteTitle(first.id)
+  assert.equal(synced.minuteTitlePending, false)
+  assert.equal(synced.minuteTitleError, undefined)
+  assert.deepEqual(calls, [['minute', '我填写的标题'], ['minute', '我填写的标题']])
+  assert.deepEqual(f.sent, [])
+})
+
 test('an unconfirmed Feishu write is never resent automatically', async () => {
   let calls = 0
   const f = fixture({ publish: async () => { calls++; throw new Error('timeout') } })
@@ -624,6 +685,8 @@ test('DSH Agent tools call the same queue and return its actual results', async 
   await f.queue.idle()
   const result = await process.execute({ query: first.url })
   assert.equal(JSON.parse(process.output.render({}, result)[0].text).item.noteUrl, 'https://example.com/docx/' + first.id)
+  const checkTranscript = tools.get('unearthed_favorites_check_douyin_transcript')
+  assert.equal((await checkTranscript.execute({ query: first.title })).error, '这条收藏当前没有可检查的转写任务')
   dispose()
   assert.equal(tools.size, 0)
 })

@@ -49,6 +49,13 @@ export function mountDouyinTools(ctx, openHost) {
       execute: ({ query }) => openHost().queue.process(query),
     },
     {
+      name: 'unearthed_favorites_check_douyin_transcript',
+      description: '立即查看收藏出土中已有妙记的逐字稿。用户说“查一下这条视频转写好了没有”时调用。query 可以是收藏标题、抖音链接、妙记链接或作品 ID。命中多条时请用户选择。拿到逐字稿会继续整理，尚未拿到会返回 transcriptReady=false。',
+      properties: { query: { type: 'string', description: '收藏标题、抖音链接、妙记链接或作品 ID' } },
+      required: ['query'],
+      execute: ({ query }) => openHost().queue.checkTranscript(query),
+    },
+    {
       name: 'unearthed_favorites_attach_douyin_tracks',
       description: '为收藏出土中需要补充视频的抖音任务导入浏览器轨道。仅在确认目标抖音作品正常播放，并已从该作品取得画面轨、声音轨和播放器时长时调用。使用现有任务的作品 ID。成功后继续原任务的飞书整理。',
       properties: {
@@ -185,10 +192,10 @@ export function createDouyinHost({ dataDir, workDir, settings, runCli, callModel
       }
       await rmdir(directory).catch(() => {})
     },
-    async upload(record) {
+    async upload(record, title) {
       mkdirSync(workDir, { recursive: true })
       const dir = await mkdtemp(join(workDir, 'douyin-upload-'))
-      const path = join(dir, basename(record.file))
+      const path = join(dir, title ? cleanVideoFilename(title, record.id) : basename(record.file))
       try {
         await copyFile(record.file, path)
         const result = await runCli([
@@ -214,6 +221,19 @@ export function createDouyinHost({ dataDir, workDir, settings, runCli, callModel
       const token = payload?.minute_token || /\/minutes\/([a-z\d]+)(?:[/?#]|$)/i.exec(url)?.[1]
       if (!token) throw new Error('飞书未返回妙记标识')
       return { token, url }
+    },
+    async syncMinuteTitle(record, title) {
+      const current = await runCli([
+        'minutes', 'minutes', 'get', '--as', 'user', '--minute-token', record.minuteToken, '--format', 'json',
+      ], 30_000)
+      if (!current.ok) rejectLark(current, '无法读取飞书妙记标题')
+      const minute = (current.data?.data ?? current.data)?.minute
+      if (minute?.token !== record.minuteToken) throw new Error('飞书没有返回对应的妙记')
+      if (minute.title === title) return
+      const result = await runCli([
+        'minutes', '+update', '--as', 'user', '--minute-token', record.minuteToken, '--topic', title, '--format', 'json',
+      ], 30_000)
+      if (!result.ok) rejectLark(result, '同步飞书妙记标题失败')
     },
     async transcript(record) {
       const dir = await mkdtemp(join(workDir, 'douyin-transcript-'))
