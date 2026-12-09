@@ -679,7 +679,13 @@ test('DSH Agent tools call the same queue and return its actual results', async 
   }))
   const attach = tools.get('unearthed_favorites_attach_douyin_tracks')
   assert.deepEqual(await attach.execute({ id: first.id }), { ok: true, id: first.id })
-  assert.equal((await tools.get('unearthed_favorites_check_douyin').execute({})).baseline, true)
+  const check = tools.get('unearthed_favorites_check_douyin')
+  assert.deepEqual(check.parameters, {
+    type: 'object',
+    properties: {},
+    additionalProperties: false,
+  })
+  assert.equal((await check.execute({})).baseline, true)
   const process = tools.get('unearthed_favorites_process_douyin')
   await process.execute({ query: '最新收藏' })
   await f.queue.idle()

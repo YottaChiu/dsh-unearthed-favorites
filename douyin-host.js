@@ -74,7 +74,7 @@ export function mountDouyinTools(ctx, openHost) {
       if (typeof tools?.register !== 'function') return
       const dispose = definitions.map(({ name, description, properties, required, execute }) => tools.register({
         name, description,
-        parameters: { type: 'object', properties, required, additionalProperties: false },
+        parameters: { type: 'object', properties, ...(required ? { required } : {}), additionalProperties: false },
         output: { schema: { type: 'object', additionalProperties: true }, render: renderTool },
         execute,
       }))

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-03T15:17:52Z",
-  "updated_at": "2026-12-07T14:41:23Z",
+  "updated_at": "2026-12-08T14:47:26Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -53,9 +53,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "46277f2847d11b297ce3394b17b64f56f27cd2ed7045330ff059353090fd12d9",
-      "size": 11185,
-      "normalized_sha256": "46277f2847d11b297ce3394b17b64f56f27cd2ed7045330ff059353090fd12d9"
+      "sha256": "70961f0d33c21cde52b5d281c40a172c4c72b832718e79d04860673b28975469",
+      "size": 11355,
+      "normalized_sha256": "70961f0d33c21cde52b5d281c40a172c4c72b832718e79d04860673b28975469"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -138,9 +138,9 @@
     },
     "douyin-host.js": {
       "role": "index",
-      "sha256": "13cfff772f95b797f4f598f9651288e74aebc24c6005ae7eb0dac117e34ea753",
-      "size": 18984,
-      "normalized_sha256": "13cfff772f95b797f4f598f9651288e74aebc24c6005ae7eb0dac117e34ea753"
+      "sha256": "d77925a501705548ba7f1efd40485081edcd11dbbabd2d5e001763d5bb687b40",
+      "size": 19009,
+      "normalized_sha256": "d77925a501705548ba7f1efd40485081edcd11dbbabd2d5e001763d5bb687b40"
     },
     "douyin-media.js": {
       "role": "index",
@@ -240,9 +240,9 @@
     },
     "test/douyin.test.js": {
       "role": "observe",
-      "sha256": "0b3ca1577460c8c5e609201ac465d0277778385d6d61539df08fc15e90eca28a",
-      "size": 40306,
-      "normalized_sha256": "0b3ca1577460c8c5e609201ac465d0277778385d6d61539df08fc15e90eca28a"
+      "sha256": "1c2dfe4c89da031aa87c3b647f5c801535c91ecbb3a7e26ecbfb747d67864cdb",
+      "size": 40445,
+      "normalized_sha256": "1c2dfe4c89da031aa87c3b647f5c801535c91ecbb3a7e26ecbfb747d67864cdb"
     },
     "test/edge-bridge.test.js": {
       "role": "observe",
