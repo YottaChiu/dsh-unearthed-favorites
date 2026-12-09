@@ -4,10 +4,10 @@
 .gitattributes[FV3T]: F:强制文本文件以 LF 检出，保证 AOCI 基线的字节级哈希在各平台一致 | R:- | A:Git 检出 | S:-
 .gitignore[FV3T]: F:排除 macOS、Node 产物以及内部需求、原型、本地临时材料 | R:code:package.json | A:Git 检出与提交候选 | S:-
 AGENTS.md[SC6S]: F:仓库 Agent 规则：AOCI 认知层的使用契约、Overview/Maintain 流程与收尾维护要求 | R:code:aoci.txt,code:aoci.meta.txt,code:aoci.code.txt | A:所有接入本仓库的编码 Agent（Claude Code、Codex 等） | S:aoci:begin/end 之间由 aoci 管理，手工修改会被后续维护覆盖
-CHANGELOG.md[SV4T]: F:按版本归档功能变更、兼容声明和迁移说明，明确包含上游项目的历史记录 | R:code:package.json,code:docs/index.html | A:在介绍页的更新日志链接中供使用者查阅 | S:-
+CHANGELOG.md[SV4T]: F:按版本归档功能、修复、兼容声明和迁移说明，记录上游历史及 0.7.1 的 DSH 公共执行入口修复 | R:code:package.json,code:docs/index.html | A:由公开介绍页链接供使用者查阅 | S:-
 DEVELOPMENT.md[SG5T]: F:记录本地开发、测试、打包、数据位置、面板接口和双文档恢复，说明纪要模型设置及旧配置兼容方式 | R:code:package.json,code:index.js,code:douyin.js,code:douyin-host.js,code:docs/README.md | A:开发和维护参考 | S:运行时文件须列入发包白名单。飞书索引名称和标识独立；创建结果不明时须按当前步骤核对，回链完成后任务才结束。
 LICENSE[SV6T]: F:为收藏出土原创贡献提供 MIT 许可条款并说明上游材料的权利归属 | R:code:README.md,code:package.json | A:源码仓库及 npm 分发包的许可正文 | S:MIT 授权范围限于收藏出土原创贡献，沿用的妙记工作台内容仍受上游权利人约束。
-README.md[SU7T]: F:说明收藏出土的安装、抖音扫码与收藏整理、会议纪要与文字记录、模型设置、笔记移出和恢复 | R:code:package.json,code:client.js,code:index.js,code:douyin-host.js,code:edge-extension/popup.html,code:LICENSE | A:公开项目说明和安装指南 | S:抖音 CLI 安装在运行 DSH 的设备上。首次检查只记新增收藏的起点，旧收藏单独加载；飞书私聊选择须引用原清单。重生成复用匹配的文字记录。共享设备需升级后同步移出状态。
+README.md[SU7T]: F:引导 DSH 桌面用户按 npm 包名安装收藏出土，说明飞书授权、抖音扫码与收藏整理、模型选择、纪要及笔记移出恢复 | R:code:package.json,code:client.js,code:index.js,code:douyin-host.js,code:edge-extension/popup.html,code:LICENSE | A:公开项目说明和安装指南 | S:桌面配置须先初始化，安装前完全退出 DSH。CLI 装在运行 DSH 的设备上。首次检查只记新增起点，旧收藏单独加载。飞书私聊选择须引用原清单。重生成复用匹配的文字记录。共享设备需升级后同步移出状态。
 client.js[EU9L]: F:注册收藏出土侧栏，展示会议及视频笔记，提供收藏批选、补查、转写查询、标题同步、扫码与模型设置 | R:code:index.js,code:package.json | A:DSH 客户端 slots 和 /unearthed-favorites HTTP 接口 | S:状态筛选可换行并显示完整计数；批选限当前视图。旧收藏从头补查只拉一页后沿共享游标继续。标题建议须保存才应用；妙记标题同步失败显示行内错误和重试。视频队列另行轮询，手动查转写用独立接口。移出成功才可撤销；活跃搜索排除已移出项。飞书创建结果未知时先核对。
 cordis.patch.yml[FC8T]: F:声明收藏出土的独立 DSH 插件身份、会议策略和北京时间 05:20 的收藏检查时刻 | R:code:index.js,code:douyin-host.js,code:package.json | A:DSH 插件组合器从 insert 创建实例 | S:装配的 ID 和包名须与客户端模块及包元数据一致。定时启用状态保存在队列。
 douyin-host.js[IB8M]: F:装配抖音账号及收藏队列，适配妙记逐字稿查询、妙记标题写回、模型调用和双文档交付，注册参数可无损 JSON 表示的 Agent 工具 | R:code:douyin.js,code:douyin-media.js,code:douyin-note.js,code:index.js | A:createDouyinHost、mountDouyinTools、createNoteDelivery | S:授权查看沿用队列绑定，查看或扫码成功不改绑定。上传用工作目录相对路径；妙记改名先核对标识及现名，标题相同省略更新。批查失败仍看该妙记是否可重试；纪要创建前回读原文段落，回链按修订号局部写入。Agent 工具的参数 Schema 不得包含 undefined；无必填字段时省略 required，避免 DSH 无损 JSON 校验拒绝整组工具。
@@ -18,7 +18,7 @@ douyin.js[AW8L]: F:合并收藏编号与详情，管理新增检查、旧收藏�
 edge-bridge.js[ES8S]: F:提供收藏出土的本机 Edge 配对、任务租约、轨道回传和阻塞反馈 | R:code:edge-extension/background.js,code:douyin.js,code:douyin-host.js,code:index.js | A:createEdgeBridge 和本机扩展 POST 接口 | S:监听 127.0.0.1，默认 37454。配对密钥位于独立数据目录。校验扩展来源、配对密钥和租约，轨道落盘前保留租约，重配使旧密钥失效。
 edge-browser.js[RW7S]: F:启动和退出工作台专用的 Mac Edge，跟踪配对、排队、移交及登录或验证阻塞 | R:code:index.js,code:edge-bridge.js | A:createEdgeBrowser 由持有队列锁的 Host 驱动 | S:使用工作台下独立持久化的用户数据目录，只向本次启动的子进程发送退出信号。等扩展上线、任务取完且没有登录或验证阻塞后自动退出。
 index.js[AB9L]: F:装配会议和视频笔记工作台，维护共享索引、预览、模型配置、移出恢复、双文档交付与抖音收藏接口 | R:code:client.js,code:cordis.patch.yml,code:douyin-host.js,code:douyin-note.js,code:edge-bridge.js,code:edge-browser.js,code:douyin-notifications.js | A:DSH Host apply、webServer 和 tools 服务 | S:共享索引按记录 ID 保留已移出项的文档指针，活跃列表与搜索排除它们。刷新写回串行，核对索引所有权与修订号，合并优先远端移出状态。队列锁保护补查、手动查转写和标题更新；扫码 PNG 校验连接及禁止缓存。会议创建意图先落盘，未知结果先核对；重生成按修订号写回、按版式及原段复用文字记录。
-package.json[FV7T]: F:声明收藏出土的 npm 包版本、DSH 服务端补丁与立即加载的 Web 入口、运行文件和图标 | R:code:cordis.patch.yml,code:index.js,code:client.js,code:douyin-media.js,code:douyin-note.js,code:edge-extension/manifest.json,code:LICENSE | A:npm 打包、DSH 插件加载器与 ./icon | S:运行文件经 files 白名单入包，新增运行时相对导入须同步白名单。许可字段指向随包分发的 LICENSE，正文界定 MIT 授权范围。
+package.json[FV7T]: F:声明公开 npm 包版本、DSH 服务端补丁与立即加载的 Web 入口、运行文件和图标 | R:code:cordis.patch.yml,code:index.js,code:client.js,code:douyin-media.js,code:douyin-note.js,code:edge-extension/manifest.json,code:LICENSE | A:npm 打包与发布、DSH 插件加载器与 ./icon | S:运行文件经 files 白名单入包，新增运行时相对导入须同步白名单。许可字段指向随包分发的 LICENSE，正文界定 MIT 授权范围。
 
 ===/<repository>/locale/===
 en.json[CL3T]: F:英文插件元信息，展示 Unearthed Favorites 及抖音视频笔记、会议纪要能力 | R:code:locale/zh.json,code:package.json | A:DSH 插件管理器读取 meta.title 与 meta.description | S:zh 与 en 的键集保持一致。
@@ -27,7 +27,7 @@ zh.json[CL3T]: F:中文插件元信息，展示收藏出土及抖音转妙记、
 ===/<repository>/docs/===
 README.md[SV3T]: F:说明收藏出土静态介绍页的预览、从 main 分支的 docs 目录发布 GitHub Pages，以及页面资源维护方式 | R:code:docs/index.html,code:docs/style.css,code:docs/app.js | A:站点维护者 | S:界面示例来自当前客户端并使用示例数据，公开包可解析后才更新公开安装说明。
 app.js[AU4S]: F:介绍页交互：导航吸顶、IntersectionObserver 入场动画与章节高亮、复制命令，并提供 __lmReady 兜底信号 | R:code:docs/index.html,code:docs/style.css | A:介绍页（defer 加载） | S:-
-index.html[EU5L]: F:介绍抖音收藏整理、笔记库和会议纪要，提供源码安装指引，并链接收藏出土的公开仓库、README 和更新日志 | R:code:docs/style.css,code:docs/app.js,code:docs/README.md,code:README.md,code:CHANGELOG.md | A:GitHub Pages 介绍页及其搜索和分享元数据 | S:界面截图使用当前客户端与示例数据。公开包尚不可用时保留本地目录安装说明；页脚以一行说明源自妙记工作台。
+index.html[EU5L]: F:介绍抖音收藏整理、笔记库与会议纪要，提供可复制的 npm 包名安装命令、GitHub 下载入口以及飞书和抖音授权说明 | R:code:docs/style.css,code:docs/app.js,code:docs/README.md,code:README.md,code:CHANGELOG.md | A:GitHub Pages 介绍页及其搜索和分享元数据 | S:安装命令的可见文本须与复制按钮的 data-copy 一致。截图使用客户端示例数据，页脚注明上游出处。
 style.css[CU4L]: F:提供介绍页的点阵背景、首屏图标与品牌文字组合、截图容器、三步收藏流程和响应式排版 | R:code:docs/index.html | A:GitHub Pages 介绍页样式表 | S:-
 
 ===/<repository>/edge-extension/===
