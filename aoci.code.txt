@@ -36,3 +36,6 @@ manifest.json[FE7T]: F:声明收藏出土抖音助手的显示名、后台脚本
 popup.html[EU4T]: F:展示收藏出土抖音助手的连接状态和配对表单 | R:code:edge-extension/manifest.json,code:edge-extension/popup.js | A:Edge 工具栏扩展弹窗 | S:-
 popup.js[EU5T]: F:向扩展后台提交配对信息并呈现连接状态 | R:code:edge-extension/popup.html,code:edge-extension/background.js | A:Edge 扩展弹窗脚本 | S:-
 
+===/<repository>/docs/superpowers/specs/===
+2026-12-11-bitable-index-design.md[SD8T]: F:规定收藏出土共享索引迁移至 Base 的字段、双表身份、导入切换、并发收敛、回滚及验收契约 | R:code:index.js,code:douyin.js,code:douyin-host.js | A:迁移Spec评审者与实现者 | S:专用元数据行标识项目和迁移阶段；旧文档仅在 Base 验收后退休并移除活动标记。失败时保留旧索引，旧客户端写入经 revision 校验失败关闭。
+
