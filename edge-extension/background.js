@@ -87,7 +87,8 @@ function trackPair(attempt, documentId) {
     if (!documentId || from !== documentId) continue
     byKind[track.kind].set(track.path, track.address)
   }
-  if (byKind.video.size !== 1 || byKind.audio.size !== 1) return null
+  const trackCounts = { video: byKind.video.size, audio: byKind.audio.size }
+  if (trackCounts.video !== 1 || trackCounts.audio !== 1) return { trackCounts }
   return {
     videoUrl: byKind.video.values().next().value,
     audioUrl: byKind.audio.values().next().value,
@@ -106,6 +107,7 @@ async function capture(config, job) {
     await chrome.tabs.update(tab, { url: expected })
     const end = Date.now() + WATCH_MS
     let reason = 'timeout'
+    let trackCounts
     while (Date.now() < end) {
       const current = await chrome.tabs.get(tab).catch(() => null)
       if (!current) { reason = 'closed'; break }
@@ -123,17 +125,18 @@ async function capture(config, job) {
         if (player?.gate) { reason = player.gate; keepTab = true; break }
         if (player?.wrongPage) { reason = 'unavailable'; break }
         if (player?.duration) {
-          const tracks = trackPair(attempt, snapshot.documentId)
-          if (tracks) {
+          const { trackCounts: counts, ...tracks } = trackPair(attempt, snapshot.documentId)
+          if (!counts) {
             await report({ action: 'complete', duration: player.duration, ...tracks })
             return
           }
+          trackCounts = counts
           reason = 'tracks'
         }
       }
       await new Promise((resolve) => setTimeout(resolve, 500))
     }
-    await report({ action: 'blocked', reason })
+    await report({ action: 'blocked', reason, ...(reason === 'tracks' && { trackCounts }) })
   } finally {
     active = null
     if (!keepTab) {

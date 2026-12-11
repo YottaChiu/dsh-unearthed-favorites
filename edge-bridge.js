@@ -9,6 +9,12 @@ const LEASE_MS = 120_000
 const MAX_BODY = 16_384
 const BLOCKED = new Set(['login', 'verification', 'unavailable', 'tracks', 'timeout', 'closed'])
 
+function captureDetail(counts) {
+  const valid = (count) => Number.isInteger(count) && count >= 0 && count <= 300
+  if (!valid(counts?.video) || !valid(counts?.audio)) return
+  return `Edge 识别到 ${counts.video} 条画面轨、${counts.audio} 条声音轨`
+}
+
 export function createEdgeBridge({ dataDir, openHost, port = 37454 }) {
   const events = new EventEmitter()
   const keyFile = join(dataDir, 'edge-pairing-key')
@@ -126,7 +132,8 @@ export function createEdgeBridge({ dataDir, openHost, port = 37454 }) {
       return reply(409, { ok: false })
     }
     if (body.action === 'blocked' && BLOCKED.has(body.reason)) {
-      host.queue.failEdgeTask(lease.id, body.reason)
+      const detail = body.reason === 'tracks' ? captureDetail(body.trackCounts) : undefined
+      host.queue.failEdgeTask(lease.id, body.reason, detail)
       lease = null
       events.emit('activity')
       return reply(200, { ok: true })
@@ -139,7 +146,7 @@ export function createEdgeBridge({ dataDir, openHost, port = 37454 }) {
     const { id } = job
     const { videoUrl, audioUrl, duration } = body
     Promise.resolve().then(() => host.attachTracks({ id, videoUrl, audioUrl, duration }))
-      .catch(() => host.queue.failEdgeTask(id, 'tracks'))
+      .catch(() => host.queue.failEdgeTask(id, 'tracks', '已识别双轨，但下载、校验或合并失败'))
       .catch(() => {})
       .finally(() => {
         if (lease === job) lease = null

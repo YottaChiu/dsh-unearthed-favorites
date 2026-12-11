@@ -829,3 +829,8 @@ test('checks both browser tracks before contacting any media host', async (t) =>
   }, {}), /抖音/)
   assert.equal(fetchMock.mock.callCount(), 0)
 })
+
+test('video processing uses a 2 GiB byte limit', async () => {
+  const { MAX_VIDEO_BYTES } = await import('../douyin-media.js')
+  assert.equal(MAX_VIDEO_BYTES, 2 * 1024 ** 3)
+})

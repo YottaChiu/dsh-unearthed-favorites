@@ -9,7 +9,8 @@ import { promisify } from 'node:util'
 import { parseDouyinJson } from './douyin.js'
 
 const execute = promisify(execFile)
-const MAX_VIDEO_BYTES = 200 * 1024 * 1024
+export const MAX_VIDEO_BYTES = 2 * 1024 ** 3
+export const VIDEO_SIZE_ERROR = '视频文件超过 2 GiB'
 const MAX_HTML_BYTES = 4 * 1024 * 1024
 const SITE = (host) => ['www.douyin.com', 'v.douyin.com', 'www.iesdouyin.com', 'douyin.com', 'iesdouyin.com'].includes(host)
 const MEDIA = (host) => SITE(host) || host.endsWith('.douyinvod.com') || host.endsWith('.douyinpic.com')
@@ -75,7 +76,7 @@ function byteLimit(max) {
   return new Transform({
     transform(chunk, _, callback) {
       size += chunk.length
-      if (size > max) callback(new Error('视频文件超过 200 MB'))
+      if (size > max) callback(new Error(VIDEO_SIZE_ERROR))
       else callback(null, chunk)
     },
   })
@@ -196,7 +197,7 @@ export async function downloadDouyinVideo(record, dataDir, probePath) {
     const mime = (media.headers.get('content-type') ?? '').toLowerCase()
     if (Number(media.headers.get('content-length')) > MAX_VIDEO_BYTES) {
       await media.body?.cancel()
-      return { error: '抖音视频超过 200 MB' }
+      return { error: VIDEO_SIZE_ERROR }
     }
     if (!mime.startsWith('video/') && !mime.includes('octet-stream')) {
       await media.body?.cancel()

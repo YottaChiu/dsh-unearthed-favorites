@@ -627,10 +627,10 @@ export function createDouyinQueue(services, { time = '05:20' } = {}) {
     }
   }
 
-  function failEdgeTask(id, reason) {
+  function failEdgeTask(id, reason, detail) {
     const record = data.items[id]
     if (record?.status === 'needs_video' && Object.hasOwn(EDGE_ERRORS, reason)) {
-      update(record, { edgeBlocked: true, edgeReason: reason, error: EDGE_ERRORS[reason] + '，也可补充 MP4 继续' })
+      update(record, { edgeBlocked: true, edgeReason: reason, error: (detail || EDGE_ERRORS[reason]) + '，也可补充 MP4 继续' })
     }
   }
 

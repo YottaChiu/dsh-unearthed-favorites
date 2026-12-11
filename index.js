@@ -16,6 +16,7 @@ import { homedir } from 'node:os'
 import { dirname, join, relative as relativePath, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createDouyinHost, createNoteDelivery, mountDouyinTools } from './douyin-host.js'
+import { MAX_VIDEO_BYTES, VIDEO_SIZE_ERROR } from './douyin-media.js'
 import { NOTE_LABEL, buildVideoNote, escapeDocXml, generationLabel, generationTimeLabel, matchesTranscript, noteDocumentTitle, noteSourceUrl, readGenerationLabel, summarizeVideoNote, videoNotePreview } from './douyin-note.js'
 import { createEdgeBridge } from './edge-bridge.js'
 import { createEdgeBrowser } from './edge-browser.js'
@@ -2838,7 +2839,7 @@ export function apply(ctx, config = {}) {
             if (action === 'check') return sendJson(res, 200, await host.queue.check())
             if (action === 'video') {
               if (req.headers['content-type'] !== 'application/octet-stream') throw httpError(415, '请选择 MP4 视频文件')
-              if (Number(req.headers['content-length']) > 200 * 1024 * 1024) throw httpError(413, '视频文件超过 200 MB')
+              if (Number(req.headers['content-length']) > MAX_VIDEO_BYTES) throw httpError(413, VIDEO_SIZE_ERROR)
               return sendJson(res, 200, await host.attach(url.searchParams.get('id'), req))
             }
             const body = await readBody(req)

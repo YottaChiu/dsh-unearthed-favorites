@@ -14,7 +14,7 @@ const tracks = {
 }
 const origin = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 
-async function setup(t) {
+async function setup(t, { importError } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'edge-bridge-test-'))
   const attached = []
   const failed = []
@@ -22,9 +22,12 @@ async function setup(t) {
     queue: {
       nextEdgeTask: () => first,
       edgeState: () => ({ gate: failed.at(-1)?.reason === 'login' }),
-      failEdgeTask: (id, reason) => failed.push({ id, reason }),
+      failEdgeTask: (id, reason, detail) => failed.push({ id, reason, ...(detail && { detail }) }),
     },
-    attachTracks: async (input) => { attached.push(input) },
+    attachTracks: async (input) => {
+      if (importError) throw importError
+      attached.push(input)
+    },
   }
   const bridge = createEdgeBridge({ dataDir: dir, openHost: () => host, port: 0 })
   await once(bridge.events, 'listening')
@@ -62,6 +65,23 @@ test('returns a browser gate to the original task and releases the claim', async
   const { job } = await (await post({ action: 'claim' })).json()
   assert.equal((await post({ action: 'blocked', id: job.id, lease: job.lease, reason: 'login' })).status, 200)
   assert.deepEqual(failed, [{ id: job.id, reason: 'login' }])
+})
+
+test('reports capture counts without forwarding media URLs', async (t) => {
+  const { post, failed } = await setup(t)
+  const { job } = await (await post({ action: 'claim' })).json()
+  assert.equal((await post({ action: 'blocked', id: job.id, lease: job.lease, reason: 'tracks',
+    trackCounts: { video: 2, audio: 1, videoUrl: tracks.videoUrl } })).status, 200)
+  assert.deepEqual(failed, [{ id: job.id, reason: 'tracks', detail: 'Edge 识别到 2 条画面轨、1 条声音轨' }])
+})
+
+test('distinguishes a host import failure from missing browser tracks', async (t) => {
+  const { bridge, post, failed } = await setup(t, { importError: new Error(tracks.videoUrl) })
+  const { job } = await (await post({ action: 'claim' })).json()
+  const settled = once(bridge.events, 'activity')
+  assert.equal((await post({ action: 'complete', id: job.id, lease: job.lease, ...tracks })).status, 202)
+  await settled
+  assert.deepEqual(failed, [{ id: job.id, reason: 'tracks', detail: '已识别双轨，但下载、校验或合并失败' }])
 })
 
 test('managed pairing revokes the old key and keeps a gated batch paused', async (t) => {
