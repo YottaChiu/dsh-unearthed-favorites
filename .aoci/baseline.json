@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-03T15:17:52Z",
-  "updated_at": "2026-12-11T12:21:55Z",
+  "updated_at": "2026-12-11T12:54:59Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -29,9 +29,9 @@
     },
     "CHANGELOG.md": {
       "role": "index",
-      "sha256": "3021a055d52a781670be2d363e4abc31a4258390ad643a7790e9724d33b3464c",
-      "size": 9287,
-      "normalized_sha256": "3021a055d52a781670be2d363e4abc31a4258390ad643a7790e9724d33b3464c"
+      "sha256": "0d98e9998ba7edb6102f45de926d9ff95a58c3f8e66cbe8b13fde24902986586",
+      "size": 9644,
+      "normalized_sha256": "0d98e9998ba7edb6102f45de926d9ff95a58c3f8e66cbe8b13fde24902986586"
     },
     "DEVELOPMENT.md": {
       "role": "index",
@@ -53,9 +53,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "156b9b5f2b42f196b176527c6cf876a2028e4cb8659fd513786b3e6aa2436c61",
-      "size": 11163,
-      "normalized_sha256": "156b9b5f2b42f196b176527c6cf876a2028e4cb8659fd513786b3e6aa2436c61"
+      "sha256": "f6d9a2099c8e676cc5e74bb08a5a889e5b4743c65fa51f8be6ab113b87788142",
+      "size": 11183,
+      "normalized_sha256": "f6d9a2099c8e676cc5e74bb08a5a889e5b4743c65fa51f8be6ab113b87788142"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -228,9 +228,9 @@
     },
     "package.json": {
       "role": "index",
-      "sha256": "5c6fb82655514ec8427769a5b32acc777d241e0b76d01431d69d6e1fc6dd9cb3",
+      "sha256": "30f2701cdc7679a2618f22c9915e257b096d25f0927bb5dbd6e2874b2fb48706",
       "size": 1276,
-      "normalized_sha256": "5c6fb82655514ec8427769a5b32acc777d241e0b76d01431d69d6e1fc6dd9cb3"
+      "normalized_sha256": "30f2701cdc7679a2618f22c9915e257b096d25f0927bb5dbd6e2874b2fb48706"
     },
     "test/douyin-auth.test.js": {
       "role": "observe",
