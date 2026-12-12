@@ -74,11 +74,11 @@ if (service === 'minutes' && command === '+detail') {
 }
 `, { mode: 0o700 })
   let handler
+  let route
   let calls = 0
   const context = {
     get(name) {
-      if (name === 'webServer') return { register: (route) => { handler = route.handler } }
-      if (name === 'connection') return { requestRejection() {} }
+      if (name === 'webServer') return { register: (registeredRoute) => { route = registeredRoute; handler = registeredRoute.handler } }
       if (name === 'llm') return { async *stream() {
         calls++
         yield { type: 'text-delta', text: JSON.stringify({ title: '发布安排', summary: '确定周三发布。', layout: 'text',
@@ -100,11 +100,12 @@ if (service === 'minutes' && command === '+detail') {
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
   }
+  assert.equal(route.auth, 'required')
   const request = async (path, body) => {
     const req = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : [])
     Object.assign(req, { method: body ? 'POST' : 'GET', url: '/unearthed-favorites' + path })
     let payload
-    await handler(req, { writeHead() {}, end(value) { payload = JSON.parse(value) } })
+    await handler(req, { writeHead() {}, end(value) { payload = JSON.parse(value) } }, { principal: { kind: 'user' } })
     return payload
   }
   const processNote = (fields = {}) => request('/process', { token: 'Meeting', ...fields })

@@ -3949,29 +3949,31 @@ export function apply(ctx, config = {}) {
   const route = {
     kind: 'prefix',
     path: '/unearthed-favorites',
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       const url = new URL(req.url ?? '/unearthed-favorites', 'http://127.0.0.1')
       const path = url.pathname
       try {
-        // 非 /api 前缀的路由不会自动过 DSH 的信任校验。补上 Host/Origin 与
-        // 浏览器登录校验，否则恶意页面可以用 DNS rebinding 读到逐字稿。
-        const connection = ctx.get('connection')
-        if (connection && typeof connection.requestRejection === 'function') {
-          const rejection = connection.requestRejection(req)
-          if (rejection !== undefined) {
-            res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
-            res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
+        // DSH 0.3 admits required routes before dispatch and passes the verified Peer.
+        // Older hosts do not pass a Peer, so retain their explicit request check.
+        if (peer === undefined) {
+          const connection = ctx.get('connection')
+          if (connection && typeof connection.requestRejection === 'function') {
+            const rejection = connection.requestRejection(req)
+            if (rejection !== undefined) {
+              res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+              res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
+              return
+            }
+          } else {
+            if (!warnedNoConnection) {
+              warnedNoConnection = true
+              console.error('[unearthed-favorites] 缺少 DSH 已认证 Peer 和旧版 connection 校验接口，/unearthed-favorites 路由拒绝服务')
+            }
+            res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+            res.end('unearthed-favorites: DSH connection service unavailable')
             return
           }
-        } else {
-          // 宁可不可用也不裸奔：没有 DSH 的连接服务就等于没有 Host/Origin 与登录校验。
-          if (!warnedNoConnection) {
-            warnedNoConnection = true
-            console.error('[unearthed-favorites] 没有 connection 服务，/unearthed-favorites 路由拒绝服务')
-          }
-          res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
-          res.end('unearthed-favorites: DSH connection service unavailable')
-          return
         }
         if (path.startsWith('/unearthed-favorites/douyin/')) {
           const action = path.slice('/unearthed-favorites/douyin/'.length)
