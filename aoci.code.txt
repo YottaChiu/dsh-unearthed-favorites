@@ -4,7 +4,7 @@
 .gitattributes[FV3T]: F:强制文本文件以 LF 检出，保证 AOCI 基线的字节级哈希在各平台一致 | R:- | A:Git 检出 | S:-
 .gitignore[FV3T]: F:排除 macOS、Node 产物以及内部需求、原型、本地临时材料 | R:code:package.json | A:Git 检出与提交候选 | S:-
 AGENTS.md[SC6S]: F:仓库 Agent 规则：AOCI 认知层的使用契约、Overview/Maintain 流程与收尾维护要求 | R:code:aoci.txt,code:aoci.meta.txt,code:aoci.code.txt | A:所有接入本仓库的编码 Agent（Claude Code、Codex 等） | S:aoci:begin/end 之间由 aoci 管理，手工修改会被后续维护覆盖
-CHANGELOG.md[SV4T]: F:按版本记录收藏出土功能、修复、兼容和发行说明，当前未发布项包含共享索引双后端与多选切换 | R:code:package.json,code:README.md,code:index.js,code:feishu-bitable.js | A:由公开介绍页链接供使用者查阅 | S:-
+CHANGELOG.md[SV4T]: F:按版本记录收藏出土功能、修复、兼容和发行说明，0.8.0 记录文档与多维表格双索引及多选切换 | R:code:package.json,code:README.md,code:index.js,code:feishu-bitable.js | A:由公开介绍页链接供使用者查阅 | S:-
 DEVELOPMENT.md[SG5T]: F:记录本地开发、测试、运行数据、HTTP接口、文档/多维表格索引选择、迁移恢复和发行方式 | R:code:package.json,code:index.js,code:client.js,code:feishu-bitable.js,code:README.md,code:docs/superpowers/specs/2026-12-11-bitable-index-design.md | A:开发和维护参考 | S:Base及文档共享活动后端集合与版本；双选持续双读双写，移出与恢复必须在活动端回读协调。
 LICENSE[SV6T]: F:为收藏出土原创贡献提供 MIT 许可条款并说明上游材料的权利归属 | R:code:README.md,code:package.json | A:源码仓库及 npm 分发包的许可正文 | S:MIT 授权范围限于收藏出土原创贡献，沿用的妙记工作台内容仍受上游权利人约束。
 README.md[SU7T]: F:说明收藏出土安装、授权、抖音和会议笔记整理、笔记库管理、索引来源多选及Edge辅助取材 | R:code:package.json,code:client.js,code:index.js,code:feishu-bitable.js,code:douyin-host.js,code:edge-extension/popup.html,code:LICENSE | A:公开项目说明与安装指南 | S:双选索引两端均持续读写；首次迁移不退休文档，只有明确取消文档来源后才停用。
@@ -19,7 +19,7 @@ edge-bridge.js[ES8S]: F:提供本机 Edge 配对、任务租约、双轨回传�
 edge-browser.js[RW7S]: F:启动和退出工作台专用的 Mac Edge，跟踪配对、排队、移交及登录或验证阻塞 | R:code:index.js,code:edge-bridge.js | A:createEdgeBrowser 由持有队列锁的 Host 驱动 | S:使用工作台下独立持久化的用户数据目录，只向本次启动的子进程发送退出信号。等扩展上线、任务取完且没有登录或验证阻塞后自动退出。
 feishu-bitable.js[IB9L]: F:适配Base发现、双表Schema、字段映射、完整分页记录读写、结构化文本/URL单元格归一化、逻辑键查询、重复行归并与移出状态核验 | R:code:index.js,code:test/feishu-bitable.test.js,code:test/library-archive.test.js | A:createBitableIndex、toBitableFields、fromBitableRecord、reconcileRows及索引迁移编排 | S:URL单元格可由CLI返回对象、对象数组或[URL](URL)字符串；比较前须提取目标URL，不能直接字符串化单元格。record_id仅定位物理行；不确定的创建先按索引键回读，普通字段更新不得覆盖移出状态
 index.js[AB9L]: F:装配会议与视频笔记工作台，编排飞书文档/多维表格共享索引、迁移切换与回滚、来源链接及抖音接口 | R:code:client.js,code:feishu-bitable.js,code:cordis.patch.yml,code:douyin-host.js,code:douyin-media.js,code:douyin-note.js,code:edge-bridge.js,code:edge-browser.js | A:DSH Host apply、HTTP/SSE路由及工具服务 | S:索引入口仅发布cutover/complete后已提交的后端链接；迁移完成响应返回与已核验Base身份一致的链接
-package.json[FV7T]: F:声明公开 npm 包版本、DSH 服务端补丁、立即加载的 Web 入口、运行文件和图标，并纳入多维表格适配模块 | R:code:cordis.patch.yml,code:index.js,code:client.js,code:feishu-bitable.js,code:douyin-media.js,code:douyin-note.js,code:edge-extension/manifest.json,code:LICENSE | A:npm 打包与发布、DSH 插件加载器与 ./icon | S:运行文件经 files 白名单入包，新增运行时相对导入须同步白名单；本轮 dry-run 已确认 feishu-bitable.js 在包内。
+package.json[FV7T]: F:声明 0.8.0 公开 npm 包、DSH 服务端补丁、立即加载的 Web 入口、运行文件和图标，并纳入多维表格适配模块 | R:code:cordis.patch.yml,code:index.js,code:client.js,code:feishu-bitable.js,code:douyin-media.js,code:douyin-note.js,code:edge-extension/manifest.json,code:LICENSE | A:npm 打包与发布、DSH 插件加载器与 ./icon | S:运行文件经 files 白名单入包，新增运行时相对导入须同步白名单；dry-run 已确认 feishu-bitable.js 在包内。
 
 ===/<repository>/locale/===
 en.json[CL3T]: F:英文插件元信息，展示 Unearthed Favorites 及抖音视频笔记、会议纪要能力 | R:code:locale/zh.json,code:package.json | A:DSH 插件管理器读取 meta.title 与 meta.description | S:zh 与 en 的键集保持一致。
