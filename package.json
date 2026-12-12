@@ -16,6 +16,7 @@
   },
   "files": [
     "index.js",
+    "feishu-bitable.js",
     "client.js",
     "douyin.js",
     "douyin-host.js",

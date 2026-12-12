@@ -21,6 +21,13 @@ import { NOTE_LABEL, buildVideoNote, escapeDocXml, generationLabel, generationTi
 import { createEdgeBridge } from './edge-bridge.js'
 import { createEdgeBrowser } from './edge-browser.js'
 import { createDouyinNotifications, findFeishuRecipient } from './douyin-notifications.js'
+import {
+  createBitableIndex,
+  INDEX_FIELD_SCHEMA,
+  METADATA_FIELD_SCHEMA,
+  reconcileRows,
+  toBitableFields,
+} from './feishu-bitable.js'
 
 const DEFAULTS = {
   pollIntervalSec: 60,
@@ -71,6 +78,11 @@ const SHARED_INDEX_TTL_MS = 5 * 60 * 1000
 const SEARCH_WINDOW_CHUNK_DAYS = 30
 const SEARCH_PAGE_SIZE = 30
 const SEARCH_MAX_PAGES = 10
+const BITABLE_TITLE = '收藏出土索引'
+const BITABLE_PROJECT_MARKER = 'dsh-unearthed-favorites'
+const BITABLE_META_KEY = `${BITABLE_PROJECT_MARKER}:index-metadata`
+const BITABLE_SCHEMA_VERSION = '2'
+const INDEX_BACKENDS = ['document', 'bitable']
 // 单实例写锁：同一台机器上开两个 DSH（桌面端 + CLI）时，只有持锁的那个做
 // 发现和启动恢复，避免把对方在途的记录判成「中断失败」或互相覆盖本地库。
 const LOCK_TTL_MS = 10 * 60 * 1000
@@ -571,6 +583,8 @@ export function apply(ctx, config = {}) {
     })
   }
 
+  const bitableIndex = createBitableIndex({ runCli })
+
   // 登录状态缓存：成功 60 秒、失败 15 秒（失败要早点重试，否则刚登录完还得等）。
   // 这样 /state 在绝大多数情况下是纯内存返回，不再每次起一个 lark-cli 子进程。
   let authCache = { at: 0, value: null, ok: false }
@@ -1020,7 +1034,14 @@ export function apply(ctx, config = {}) {
     if (!result.ok) return null
     const document = result.data?.data?.document ?? {}
     const content = document.content ?? ''
-    return { content, rows: parseIndexRows(content), revisionId: Number(document.revision_id) }
+    const backendMatch = /^> 索引后端：([a-z,]+) · 配置版本：(\d+)$/m.exec(content)
+    return {
+      content,
+      rows: parseIndexRows(content),
+      revisionId: Number(document.revision_id),
+      activeBackends: backendMatch ? backendMatch[1].split(',').filter((backend) => INDEX_BACKENDS.includes(backend)) : null,
+      configVersion: backendMatch?.[2] ?? '',
+    }
   }
 
   // 标题和表格格式可能与其他项目相同。只认本项目写入的索引标识。
@@ -1052,6 +1073,9 @@ export function apply(ctx, config = {}) {
       `> 由「收藏出土」自动维护${options.marker === false ? '' : ` · 索引标识 ${INDEX_MARKER}`} · 最后更新 ${toIsoSeconds(now())} · 共 ${activeRows.length} 条`,
       '',
     )
+    if (options.marker !== false && store.migration?.activeBackends?.includes('document')) {
+      lines.push(`> 索引后端：${store.migration.activeBackends.slice().sort().join(',')} · 配置版本：${store.migration.configVersion || '1'}`, '')
+    }
     function appendTable(tableRows, archived = false) {
       const hasVideos = tableRows.some((row) => row.sourceUrl)
       lines.push(
@@ -1185,8 +1209,87 @@ export function apply(ctx, config = {}) {
     return queueIndexTask(() => runSharedRefresh(options))
   }
 
+  async function runBitableRefresh(stats) {
+    if (!await assertBitableBackendCurrent()) return runSharedRefresh({ force: true })
+    const { appToken, rowsTableId } = store.index?.backend === 'bitable' ? store.index : store.migration ?? {}
+    if (!appToken || !rowsTableId) throw new Error(`本机多维表格索引身份不完整（Base=${Boolean(appToken)}，记录表=${Boolean(rowsTableId)}，后端=${store.index?.backend ?? 'document'}）`)
+    const result = await bitableIndex.listRows({ appToken, tableId: rowsTableId })
+    const groups = reconcileRows(result.rows)
+    const rows = Object.create(null)
+    for (const group of groups) {
+      rows[group.indexKey] = group.row
+      adoptIndexRow(group.row, stats)
+    }
+    stats.fetched = result.rows.length
+    store.shared.duplicates = groups.filter((group) => group.recordIds.length > 1).map((group) => group.indexKey)
+    store.shared.documents = [{ appToken, tableId: rowsTableId }]
+    store.shared.discoveryOk = true
+    setSharedIndexRows(rows, { fetchedAt: now(), failedAt: 0 })
+    saveStore()
+    return stats
+  }
+
+  function indexBackendsForDispatch() {
+    const migration = store.migration
+    const phase = migration?.state
+    if (!phase) return migration?.activeBackends
+
+    const committed = ['cutover', 'complete'].includes(phase)
+    const activeBackends = committed ? migration.activeBackends ?? [] : []
+    if (store.index?.backend === 'bitable' && !activeBackends.includes('bitable')) {
+      if (committed && !activeBackends.includes('document')) {
+        throw httpError(409, '当前迁移阶段没有活动索引后端，已停止索引写入')
+      }
+      const documentToken = String(migration.legacyDocumentToken ?? '')
+      if (!documentToken) throw httpError(409, '多维表格尚未成为活动索引，且缺少旧文档身份；已停止索引写入')
+      store.index = { token: documentToken, url: store.index.url }
+      saveStore()
+      flushStore()
+    }
+    return activeBackends
+  }
+
   async function runSharedRefresh(options = {}) {
     const stats = { adopted: 0, added: 0, fetched: 0 }
+    await syncBackendConfigFromBitable()
+    const activeBackends = indexBackendsForDispatch()
+    if (store.index?.backend === 'bitable' && (!activeBackends || activeBackends.includes('bitable'))) {
+      try {
+        return await runBitableRefresh(stats)
+      } catch (error) {
+        store.shared.failedAt = now()
+        saveStore()
+        throw error
+      }
+    }
+    if (activeBackends?.includes('bitable')) {
+      const documentStats = await runSharedRefreshDocument({ ...options, skipRebuild: true }, stats)
+      const documentRows = structuredClone(store.shared.rows ?? {})
+      try {
+        const bitableStats = await runBitableRefresh({ adopted: 0, added: 0, fetched: 0 })
+        const merged = Object.create(null)
+        Object.assign(merged, documentRows)
+        for (const [token, baseRow] of Object.entries(store.shared.rows ?? {})) {
+          const documentRow = merged[token]
+          merged[token] = { ...(documentRow ?? {}), ...baseRow }
+          if (documentRow?.archived || baseRow.archived) merged[token].archived = true
+        }
+        setSharedIndexRows(merged, { fetchedAt: now(), failedAt: 0 })
+        return {
+          adopted: documentStats.adopted + bitableStats.adopted,
+          added: documentStats.added + bitableStats.added,
+          fetched: documentStats.fetched + bitableStats.fetched,
+        }
+      } catch (error) {
+        store.shared.failedAt = now()
+        saveStore()
+        throw error
+      }
+    }
+    return runSharedRefreshDocument(options, stats)
+  }
+
+  async function runSharedRefreshDocument(options = {}, stats = { adopted: 0, added: 0, fetched: 0 }) {
     const fresh = now() - Number(store.shared?.fetchedAt ?? 0) < indexTtlMs()
     // 上次读索引失败（权限/网络）时退避 2 分钟，别每个轮询周期都撞一次
     const failedRecently = now() - Number(store.shared?.failedAt ?? 0) < 2 * 60 * 1000
@@ -1244,6 +1347,7 @@ export function apply(ctx, config = {}) {
     }
 
     if (!docs.length) {
+      if (!options.skipBitableDiscovery && await discoverCutoverBitableIndex()) return runBitableRefresh(stats)
       // 云空间清单/搜索都跑通、确实 0 份：记下时间，别每个轮询周期都去搜
       if (!candidates.length && found.ok) {
         store.shared = {
@@ -1291,6 +1395,22 @@ export function apply(ctx, config = {}) {
     setSharedIndexRows(rows, { fetchedAt: now(), failedAt: 0 })
     for (const row of Object.values(rows)) adoptIndexRow(row, stats)
     saveStore()
+
+    if (canonical.activeBackends?.includes('bitable') && !store.migration?.activeBackends?.includes('bitable')) {
+      const documentRows = structuredClone(rows)
+      await discoverCutoverBitableIndex()
+      const bitableStats = await runBitableRefresh({ adopted: 0, added: 0, fetched: 0 })
+      const merged = Object.assign(Object.create(null), documentRows)
+      for (const [token, row] of Object.entries(store.shared.rows ?? {})) {
+        const docRow = merged[token]
+        merged[token] = { ...(docRow ?? {}), ...row, archived: Boolean(docRow?.archived || row.archived) }
+      }
+      setSharedIndexRows(merged, { fetchedAt: now(), failedAt: 0 })
+      for (const row of Object.values(merged)) adoptIndexRow(row, stats)
+      stats.adopted += bitableStats.adopted
+      stats.added += bitableStats.added
+      stats.fetched += bitableStats.fetched
+    }
 
     const canonicalTokens = new Set(canonical.rows.map((row) => row.token))
     const additionalRows = Object.values(rows).filter((row) => !canonicalTokens.has(row.token))
@@ -1529,9 +1649,139 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  async function doRebuildIndex({ videosOnly = false, archiveChange, additionalRows = [] } = {}) {
+  function sameIndexValue(left, right) {
+    return JSON.stringify(left) === JSON.stringify(right)
+  }
+
+  function isEmptyIndexValue(value) {
+    return value == null || value === '' || value === 0 || (Array.isArray(value) && value.length === 0)
+  }
+
+  async function doRebuildBitableIndex({ videosOnly = false, archiveChange, additionalRows = [] } = {}) {
+    if (disposed) return
+    if (!await assertBitableBackendCurrent()) return doRebuildIndex({ videosOnly, archiveChange, additionalRows })
+    const { appToken, rowsTableId } = store.index?.backend === 'bitable' ? store.index : store.migration ?? {}
+    if (!appToken || !rowsTableId) throw new Error('本机多维表格索引身份不完整')
+    let remote = await bitableIndex.listRows({ appToken, tableId: rowsTableId })
+    let groups = reconcileRows(remote.rows)
+    let byToken = new Map(groups.map((group) => [group.indexKey, group]))
+
+    if (archiveChange) {
+      const { token, archived } = archiveChange
+      let group = byToken.get(token)
+      if (!group) {
+        const record = Object.hasOwn(store.items, token)
+          ? store.items[token]
+          : completedVideoRecords(false).find((item) => item.token === token)
+        const row = record && recordIndexRow(record)
+        if (!row?.docUrl) throw httpError(404, '找不到可移出或恢复的笔记')
+        await bitableIndex.createRows({ appToken, tableId: rowsTableId, rows: [row] })
+        remote = await bitableIndex.listRows({ appToken, tableId: rowsTableId })
+        groups = reconcileRows(remote.rows)
+        byToken = new Map(groups.map((item) => [item.indexKey, item]))
+        group = byToken.get(token)
+      }
+      const physicalRows = remote.rows.filter((row) => row.indexKey === token)
+      if (physicalRows.length && physicalRows.every((row) => row.archived === archived)) {
+        setSharedIndexRows(Object.fromEntries(groups.map((item) => [item.indexKey, item.row])), { fetchedAt: now() })
+        saveStore()
+        return
+      }
+      const state = await bitableIndex.setArchiveState({
+        appToken,
+        tableId: rowsTableId,
+        indexKey: token,
+        archived,
+        operationId: `archive:${token}:${archived ? 'removed' : 'restored'}:${now()}`,
+        now: now(),
+      })
+      if (!state.confirmed) {
+        throw httpError(409, state.archived
+          ? '移出状态已保留，但部分副本尚未确认；请稍后重试'
+          : '尚未确认所有副本都已恢复；笔记仍按已移出处理')
+      }
+      remote = await bitableIndex.listRows({ appToken, tableId: rowsTableId })
+      groups = reconcileRows(remote.rows)
+      setSharedIndexRows(Object.fromEntries(groups.map((item) => [item.indexKey, item.row])), { fetchedAt: now() })
+      broadcastRev('index')
+      return
+    }
+
+    const currentRows = Object.fromEntries(groups.map((group) => [group.indexKey, group.row]))
+    if (videosOnly && !videoIndexNeedsUpdate(completedVideoRecords(false), currentRows)) {
+      setSharedIndexRows(currentRows, { fetchedAt: now(), failedAt: 0 })
+      saveStore()
+      return
+    }
+
+    const rowsById = new Map(remote.rows.map((row) => [row.recordId, row]))
+    const creates = []
+    const records = [...additionalRows.map(indexRowRecord), ...listRecords(), ...completedVideoRecords(false)]
+    for (const record of records) {
+      if (!record.delivery?.docUrl) continue
+      let group = byToken.get(record.token)
+      if (!group) {
+        creates.push(recordIndexRow(record))
+        continue
+      }
+      if (group.archived) continue
+
+      const desired = toBitableFields(recordIndexRow(record))
+      const current = toBitableFields(group.row)
+      const changed = {}
+      for (const [field, value] of Object.entries(desired)) {
+        if (field === '已移出' || field === '状态更新时间' || field === '状态操作 ID') continue
+        if (field !== '规范记录' && isEmptyIndexValue(value) && !isEmptyIndexValue(current[field])) continue
+        if (!sameIndexValue(value, current[field])) changed[field] = value
+      }
+      if (Object.keys(changed).length) {
+        await bitableIndex.updateRow({
+          appToken, tableId: rowsTableId, recordId: group.canonicalRecordId, fields: changed,
+        })
+      }
+      for (const recordId of group.recordIds) {
+        const expectedCanonical = recordId === group.canonicalRecordId
+        const existing = rowsById.get(recordId)
+        if (!existing || existing.canonical === expectedCanonical) continue
+        await bitableIndex.updateRow({
+          appToken,
+          tableId: rowsTableId,
+          recordId,
+          fields: { '规范记录': expectedCanonical },
+        })
+      }
+    }
+    if (creates.length) await bitableIndex.createRows({ appToken, tableId: rowsTableId, rows: creates })
+
+    remote = await bitableIndex.listRows({ appToken, tableId: rowsTableId })
+    groups = reconcileRows(remote.rows)
+    const rows = Object.fromEntries(groups.map((group) => [group.indexKey, group.row]))
+    store.shared.duplicates = groups.filter((group) => group.recordIds.length > 1).map((group) => group.indexKey)
+    setSharedIndexRows(rows, { fetchedAt: now(), failedAt: 0 })
+    saveStore()
+    broadcastRev('index')
+  }
+
+  async function doRebuildIndex(options = {}) {
+    await syncBackendConfigFromBitable()
+    const activeBackends = indexBackendsForDispatch()
+    if (activeBackends?.includes('bitable') && options.backendDispatch !== true) {
+      const backendOptions = { ...options, backendDispatch: true }
+      if (activeBackends.includes('document')) await doRebuildDocumentIndex(backendOptions)
+      await doRebuildBitableIndex(backendOptions)
+      return runSharedRefresh({ force: true, skipRebuild: true })
+    }
+    if (store.index?.backend === 'bitable' && (!activeBackends || activeBackends.includes('bitable'))) {
+      return doRebuildBitableIndex(options)
+    }
+    return doRebuildDocumentIndex(options)
+  }
+
+  async function doRebuildDocumentIndex(options = {}) {
+    const { videosOnly = false, archiveChange, additionalRows = [] } = options
     if (disposed) return
     if (!store.index.token) {
+      if (await discoverCutoverBitableIndex()) return doRebuildBitableIndex(options)
       // 先采纳云端现有索引，避免每台设备各建一份。
       await runSharedRefresh({ force: true, skipRebuild: true })
       if (disposed) return
@@ -1549,6 +1799,12 @@ export function apply(ctx, config = {}) {
     const videos = completedVideoRecords(false)
     if (!isOurIndexDoc(latest)) {
       throw new Error('暂时无法核对飞书索引，稍后重试')
+    }
+    if (options.allowBackendConfigChange !== true
+      && store.migration?.activeBackends?.includes('document') && latest.activeBackends
+      && latest.activeBackends.slice().sort().join(',')
+        !== store.migration.activeBackends.slice().sort().join(',')) {
+      throw httpError(409, '共享索引来源配置已在其他设备更新，请先刷新索引再重试')
     }
     const remoteRows = Object.fromEntries([...additionalRows, ...latest.rows].map((row) => [row.token, row]))
     if (videosOnly && !videoIndexNeedsUpdate(videos, remoteRows)) {
@@ -1602,6 +1858,961 @@ export function apply(ctx, config = {}) {
     if (disposed) return
     setSharedIndexRows(nextRows, { fetchedAt: now() })
     broadcastRev('index')
+  }
+
+  async function previewIndexMigration() {
+    if (store.index?.backend === 'bitable') throw httpError(409, '索引已经切换到多维表格')
+    const found = await findIndexDocs()
+    if (!found.ok) throw httpError(503, '暂时无法完整读取旧索引，不能生成迁移预览')
+    if (store.migration?.activeBackends?.includes('bitable')) {
+      await runSharedRefresh({ force: true, skipRebuild: true })
+    } else {
+      await runSharedRefreshDocument({
+        force: true,
+        skipRebuild: true,
+        skipBitableDiscovery: true,
+      })
+    }
+    if (disposed) throw httpError(503, '插件已卸载')
+    const sourceDocumentToken = store.index?.token
+    const sourceDoc = sourceDocumentToken ? await fetchIndexDoc(sourceDocumentToken) : null
+    if (!isOurIndexDoc(sourceDoc) || !Number.isSafeInteger(sourceDoc.revisionId) || sourceDoc.revisionId <= 0) {
+      throw httpError(409, '没有可验证的活动旧索引，迁移预览已停止')
+    }
+
+    const rows = new Map(Object.entries(store.shared.rows ?? {}))
+    for (const record of [...listRecords(), ...completedVideoRecords(false)]) {
+      if (!record.delivery?.docUrl) continue
+      const existing = rows.get(record.token)
+      if (existing?.archived) continue
+      const incoming = recordIndexRow(record)
+      const merged = { ...(existing ?? {}), ...incoming }
+      for (const field of ['title', 'minutesUrl', 'sourceUrl', 'docToken', 'docUrl']) {
+        if (!incoming[field] && existing?.[field]) merged[field] = existing[field]
+      }
+      if (!(incoming.whenMs > 0) && existing?.whenMs > 0) merged.whenMs = existing.whenMs
+      if (!(incoming.durationMs > 0) && existing?.durationMs > 0) merged.durationMs = existing.durationMs
+      if (existing?.archived) merged.archived = true
+      rows.set(record.token, merged)
+    }
+    for (const token of rows.keys()) {
+      if (!/^(?:[A-Za-z0-9]+|douyin:[1-9]\d{0,23})$/.test(token)) {
+        throw httpError(409, `旧索引包含无效逻辑键：${token || '(空)'}`)
+      }
+    }
+
+    const occurrences = new Map()
+    for (const doc of found.docs) {
+      const fetched = await fetchIndexDoc(doc.token)
+      if (!isOurIndexDoc({ ...doc, ...fetched })) continue
+      for (const row of fetched.rows) occurrences.set(row.token, (occurrences.get(row.token) ?? 0) + 1)
+    }
+    const logicalRows = [...rows.values()].sort((a, b) => (b.whenMs ?? 0) - (a.whenMs ?? 0))
+    return {
+      preview: {
+        total: logicalRows.length,
+        active: logicalRows.filter((row) => !row.archived).length,
+        archived: logicalRows.filter((row) => row.archived).length,
+        duplicateKeys: [...occurrences.values()].filter((count) => count > 1).length,
+        missingOptionalLinks: logicalRows.filter((row) =>
+          !row.minutesUrl || !row.docUrl || (row.sourceUrl === '' && row.token.startsWith('douyin:'))).length,
+        sourceDocumentToken,
+      },
+      sourceDocumentToken,
+      sourceRevisionId: sourceDoc.revisionId,
+      rows: logicalRows,
+    }
+  }
+
+  function metadataCell(fields, name) {
+    const value = fields?.[name]
+    return Array.isArray(value) ? value[0] ?? '' : value ?? ''
+  }
+
+  function assertBitableFields(actual, expected, tableName) {
+    const names = actual.map((field) => String(field.name ?? '')).sort()
+    const expectedNames = expected.map((field) => field.name).sort()
+    if (JSON.stringify(names) !== JSON.stringify(expectedNames)) {
+      throw httpError(409, `多维表格「${tableName}」字段与已批准的 schema 不匹配`)
+    }
+    for (const expectedField of expected) {
+      const field = actual.find((candidate) => candidate.name === expectedField.name)
+      const fieldType = field?.type_name ?? (typeof field?.type === 'string' ? field.type : field?.type?.type)
+      if (!fieldType || String(fieldType).toLowerCase() !== expectedField.type.toLowerCase()) {
+        throw httpError(409, `多维表格「${tableName}」字段「${expectedField.name}」类型不匹配`)
+      }
+    }
+  }
+
+  async function inspectMigrationBase(baseToken) {
+    const inspection = await bitableIndex.inspectBase({ appToken: baseToken })
+    const noteTables = inspection.tables.filter((table) => table.name === '笔记索引')
+    const metadataTables = inspection.tables.filter((table) => table.name === '索引元数据')
+    if (noteTables.length !== 1 || metadataTables.length !== 1) {
+      throw httpError(409, '专用多维表格必须恰有「笔记索引」和「索引元数据」两张表')
+    }
+    assertBitableFields(noteTables[0].fields, INDEX_FIELD_SCHEMA, '笔记索引')
+    assertBitableFields(metadataTables[0].fields, METADATA_FIELD_SCHEMA, '索引元数据')
+    return { appToken: baseToken, rowsTableId: noteTables[0].tableId, metaTableId: metadataTables[0].tableId }
+  }
+
+  async function assertBitableBackendCurrent() {
+    const { appToken, metaTableId } = store.index?.backend === 'bitable' ? store.index : store.migration ?? {}
+    if (!appToken || !metaTableId) throw httpError(409, `本机多维表格索引身份不完整（Base=${Boolean(appToken)}，元数据表=${Boolean(metaTableId)}）`)
+    const matches = await bitableIndex.findMetadataRecords({
+      appToken,
+      tableId: metaTableId,
+      metaKey: BITABLE_META_KEY,
+    })
+    if (matches.length !== 1) throw httpError(409, '多维表格项目元数据不唯一，已停止写入')
+    const fields = matches[0].fields
+    const marker = metadataCell(fields, 'Project Marker')
+    const phase = String(metadataCell(fields, 'Migration State'))
+    if (marker === BITABLE_PROJECT_MARKER && ['cutover', 'complete'].includes(phase)) {
+      const configured = String(metadataCell(fields, 'Active Backends') || '')
+      if (configured) {
+        const activeBackends = configured.split(',').filter((backend) => INDEX_BACKENDS.includes(backend)).sort()
+        if (activeBackends.join(',') !== (store.migration?.activeBackends ?? []).slice().sort().join(',')) {
+          throw httpError(409, '本机与多维表格的索引后端配置不一致，已停止写入')
+        }
+      }
+      return true
+    }
+    if (marker !== `${BITABLE_PROJECT_MARKER}:rolled-back`) {
+      throw httpError(409, '多维表格已不再是活动索引，已停止写入')
+    }
+
+    const documentToken = String(metadataCell(fields, 'Legacy Document Token'))
+    const found = await findIndexDocs()
+    const active = found.docs.find((doc) => doc.token === documentToken)
+    const document = active && await fetchIndexDoc(documentToken)
+    if (!active || !found.ok || !isOurIndexDoc(document) || isRetiredIndexDoc({ ...active, ...document })) {
+      throw httpError(503, '回滚文档尚未完成发布，Base 写入已失败关闭')
+    }
+    store.index = { ...active, token: documentToken }
+    store.migration = { ...store.migration, state: 'rolled_back', legacyDocumentToken: documentToken }
+    saveStore()
+    flushStore()
+    return false
+  }
+
+  async function syncBackendConfigFromBitable() {
+    if (!store.migration?.appToken || !store.migration?.metaTableId
+      || !store.migration.activeBackends?.includes('bitable')
+      || !['cutover', 'complete'].includes(store.migration.state)) return
+    const matches = await bitableIndex.findMetadataRecords({
+      appToken: store.migration.appToken,
+      tableId: store.migration.metaTableId,
+      metaKey: BITABLE_META_KEY,
+    })
+    if (matches.length !== 1) throw httpError(409, '多维表格项目元数据不唯一，停止索引写入')
+    const meta = matches[0]
+    if (metadataCell(meta.fields, 'Project Marker') !== BITABLE_PROJECT_MARKER) {
+      throw httpError(409, '多维表格项目标记不匹配，停止索引写入')
+    }
+    const activeBackends = String(metadataCell(meta.fields, 'Active Backends') || 'bitable')
+      .split(',').filter((backend) => INDEX_BACKENDS.includes(backend)).sort()
+    if (!activeBackends.length) throw httpError(409, '共享索引配置为空，停止索引写入')
+    if (activeBackends.join(',') === (store.migration.activeBackends ?? []).slice().sort().join(',')) return
+    await assertSelectedBackendsAvailable(activeBackends, meta)
+    store.migration = {
+      ...store.migration,
+      activeBackends,
+      configVersion: String(metadataCell(meta.fields, 'Backend Config Version') || '1'),
+    }
+    if (activeBackends.includes('document')) {
+      store.index = { token: store.migration.legacyDocumentToken, url: store.index?.url }
+    } else {
+      store.index = { backend: 'bitable', token: store.migration.appToken, ...store.migration }
+    }
+    saveStore()
+    flushStore()
+  }
+
+  async function requireMigrationMetadata({ appToken, metaTableId, legacyDocumentToken }) {
+    const matches = await bitableIndex.findMetadataRecords({
+      appToken,
+      tableId: metaTableId,
+      metaKey: BITABLE_META_KEY,
+    })
+    if (matches.length !== 1) {
+      throw httpError(409, matches.length
+        ? '多维表格包含重复项目元数据，迁移已停止'
+        : 'Base 已存在但缺少项目元数据标记，不能安全接管')
+    }
+    const meta = matches[0]
+    if (metadataCell(meta.fields, 'Project Marker') !== BITABLE_PROJECT_MARKER
+      || String(metadataCell(meta.fields, 'Schema Version')) !== BITABLE_SCHEMA_VERSION
+      || (legacyDocumentToken && metadataCell(meta.fields, 'Legacy Document Token') !== legacyDocumentToken)) {
+      throw httpError(409, '多维表格项目标记、schema 版本或旧文档身份不匹配')
+    }
+    return meta
+  }
+
+  async function discoverCutoverBitableIndex() {
+    const candidates = await bitableIndex.discoverBase({ title: BITABLE_TITLE })
+    if (!candidates.length) return false
+    if (candidates.length !== 1) throw httpError(409, '发现多个同名多维表格，索引接入已停止')
+    const resources = await inspectMigrationBase(candidates[0].baseToken)
+    const matches = await bitableIndex.findMetadataRecords({
+      appToken: resources.appToken,
+      tableId: resources.metaTableId,
+      metaKey: BITABLE_META_KEY,
+    })
+    if (matches.length !== 1) throw httpError(409, '多维表格缺少唯一项目元数据，索引接入已停止')
+    const meta = matches[0]
+    const phase = String(metadataCell(meta.fields, 'Migration State'))
+    if (metadataCell(meta.fields, 'Project Marker') !== BITABLE_PROJECT_MARKER
+      || String(metadataCell(meta.fields, 'Schema Version')) !== BITABLE_SCHEMA_VERSION) {
+      throw httpError(409, '多维表格项目身份或 schema 版本不匹配，索引接入已停止')
+    }
+    if (phase !== 'cutover' && phase !== 'complete') {
+      throw httpError(409, `索引迁移处于「${phase || '未知'}」阶段，暂不能作为活动索引`)
+    }
+    const activeBackends = String(metadataCell(meta.fields, 'Active Backends') || 'bitable')
+      .split(',').filter((backend) => INDEX_BACKENDS.includes(backend)).sort()
+    if (activeBackends.includes('document')) {
+      const documentToken = String(metadataCell(meta.fields, 'Legacy Document Token') || '')
+      const document = documentToken && await fetchIndexDoc(documentToken)
+      if (!document || !isOurIndexDoc(document) || isRetiredIndexDoc(document)) {
+        throw httpError(409, '共享配置要求活动文档索引，但文档无法核验')
+      }
+      assertDocumentBackendConfig(document, meta.fields)
+    }
+    store.index = activeBackends.includes('document')
+      ? store.index
+      : { backend: 'bitable', token: resources.appToken, ...resources }
+    store.migration = {
+      ...store.migration,
+      ...resources,
+      appToken: resources.appToken,
+      legacyDocumentToken: metadataCell(meta.fields, 'Legacy Document Token'),
+      metaRecordId: meta.recordId,
+      state: phase,
+      activeBackends: String(metadataCell(meta.fields, 'Active Backends') || 'bitable').split(',').filter((backend) => INDEX_BACKENDS.includes(backend)),
+      configVersion: String(metadataCell(meta.fields, 'Backend Config Version') || '1'),
+    }
+    if (store.migration.activeBackends.includes('document')) {
+      const legacy = await fetchIndexDoc(store.migration.legacyDocumentToken)
+      if (!legacy || !isOurIndexDoc(legacy) || isRetiredIndexDoc(legacy)) {
+        throw httpError(409, '共享配置要求文档索引，但活动文档无法核验')
+      }
+      store.index = { token: store.migration.legacyDocumentToken, url: `https://my.feishu.cn/docx/${store.migration.legacyDocumentToken}` }
+    }
+    saveStore()
+    flushStore()
+    return true
+  }
+
+  function assertDocumentBackendConfig(document, metadataFields) {
+    const expectedBackends = String(metadataCell(metadataFields, 'Active Backends') || 'bitable').split(',').filter(Boolean).sort()
+    const expectedVersion = String(metadataCell(metadataFields, 'Backend Config Version') || '1')
+    if (document.activeBackends
+      && (document.activeBackends.slice().sort().join(',') !== expectedBackends.join(',')
+        || String(document.configVersion) !== expectedVersion)) {
+      throw httpError(409, '飞书文档与多维表格的索引来源配置不一致，已停止切换')
+    }
+    if (!document.activeBackends && expectedBackends.includes('document')) {
+      throw httpError(409, '活动文档缺少共享索引配置版本，已停止切换')
+    }
+  }
+
+  async function assertSelectedBackendsAvailable(backends, meta) {
+    const documentToken = String(metadataCell(meta.fields, 'Legacy Document Token') || store.migration?.legacyDocumentToken || '')
+    if (backends.includes('document')) {
+      const document = documentToken && await fetchIndexDoc(documentToken)
+      if (!document || !isOurIndexDoc(document) || isRetiredIndexDoc(document)) {
+        throw httpError(409, '所选飞书文档索引不可用或已退休，未修改活动后端配置')
+      }
+      assertDocumentBackendConfig(document, meta.fields)
+    }
+    if (backends.includes('bitable')) {
+      const result = await bitableIndex.listRows({
+        appToken: store.migration.appToken,
+        tableId: store.migration.rowsTableId,
+      })
+      if (!result.complete) throw httpError(503, '多维表格索引未完整读取，未修改活动后端配置')
+    }
+  }
+
+  async function createFreshDocumentIndexFromBitable(meta) {
+    const latest = await bitableIndex.listRows({
+      appToken: store.migration.appToken,
+      tableId: store.migration.rowsTableId,
+    })
+    const rows = reconcileRows(latest.rows).map((group) => group.row)
+    const created = await createDoc(settings.indexTitle, indexMarkdown(rows), { asUser: true })
+    if (!created.token) throw httpError(503, '已创建文档索引但未取得文档身份，来源切换暂未完成')
+    const verify = await fetchIndexDoc(created.token)
+    if (!verify || !isOurIndexDoc(verify)
+      || JSON.stringify(verify.rows.map((row) => row.token).sort()) !== JSON.stringify(rows.map((row) => row.token).sort())) {
+      throw httpError(409, '新文档索引未通过回读核验，来源切换已停止')
+    }
+    await bitableIndex.updateRow({
+      appToken: store.migration.appToken,
+      tableId: store.migration.metaTableId,
+      recordId: meta.recordId,
+      fields: { 'Legacy Document Token': created.token },
+    })
+    meta.fields = { ...meta.fields, 'Legacy Document Token': created.token }
+    store.migration = { ...store.migration, legacyDocumentToken: created.token }
+    store.index = { token: created.token, url: created.url, createTime: now() }
+    saveStore()
+    flushStore()
+    return rows
+  }
+
+  async function reconcileBackendsBeforeSelection(meta) {
+    const documentToken = String(metadataCell(meta.fields, 'Legacy Document Token') || store.migration?.legacyDocumentToken || '')
+    const document = documentToken && await fetchIndexDoc(documentToken)
+    if (!document || !isOurIndexDoc(document) || isRetiredIndexDoc(document)) {
+      throw httpError(409, '无法读取活动索引文档，未应用后端切换')
+    }
+    const baseResult = await bitableIndex.listRows({
+      appToken: store.migration.appToken,
+      tableId: store.migration.rowsTableId,
+    })
+    const groups = reconcileRows(baseResult.rows)
+    const merged = new Map(document.rows.map((row) => [row.token, { ...row }]))
+    for (const group of groups) {
+      const existing = merged.get(group.indexKey)
+      const combined = { ...(existing ?? {}), ...group.row }
+      if (existing) {
+        for (const field of ['title', 'whenMs', 'durationMs', 'minutesUrl', 'sourceUrl', 'docToken', 'docUrl']) {
+          if (isEmptyIndexValue(group.row[field]) && !isEmptyIndexValue(existing[field])) combined[field] = existing[field]
+        }
+      }
+      combined.archived = Boolean(existing?.archived || group.archived)
+      merged.set(group.indexKey, combined)
+    }
+    const baseKeys = new Set(groups.map((group) => group.indexKey))
+    const missingRows = [...merged.values()].filter((row) => !baseKeys.has(row.token))
+    if (missingRows.length) {
+      await bitableIndex.createRows({
+        appToken: store.migration.appToken,
+        tableId: store.migration.rowsTableId,
+        rows: missingRows,
+      })
+    }
+    for (const [token, row] of merged) {
+      if (!row.archived) continue
+      const physical = baseResult.rows.filter((entry) => entry.indexKey === token)
+      if (!physical.length && missingRows.some((entry) => entry.token === token)) continue
+      if (physical.length && physical.some((entry) => !entry.archived)) {
+        const confirmed = await bitableIndex.setArchiveState({
+          appToken: store.migration.appToken,
+          tableId: store.migration.rowsTableId,
+          indexKey: token,
+          archived: true,
+          operationId: `archive:${token}:migration-reconcile:${now()}`,
+          now: now(),
+        })
+        if (!confirmed.confirmed) throw httpError(409, `移出状态「${token}」未能同步到多维表格，未切换索引来源`)
+      }
+    }
+    const rows = [...merged.values()]
+    const verifiedBase = await bitableIndex.listRows({
+      appToken: store.migration.appToken,
+      tableId: store.migration.rowsTableId,
+    })
+    const verifiedGroups = reconcileRows(verifiedBase.rows)
+    if (verifiedGroups.length !== rows.length
+      || rows.some((row) => verifiedGroups.find((group) => group.indexKey === row.token)?.archived !== Boolean(row.archived))) {
+      throw httpError(409, '多维表格状态协调未通过，未切换索引来源')
+    }
+    if (!Number.isSafeInteger(document.revisionId) || document.revisionId <= 0) {
+      throw httpError(409, '无法确认索引文档版本，未应用后端切换')
+    }
+    await overwriteDoc(documentToken, indexMarkdown(rows), document.revisionId, { asUser: true })
+    const verify = await fetchIndexDoc(documentToken)
+    if (!verify || !isOurIndexDoc(verify)
+      || JSON.stringify(verify.rows.map((row) => row.token).sort()) !== JSON.stringify(rows.map((row) => row.token).sort())
+      || rows.some((row) => Boolean(verify.rows.find((candidate) => candidate.token === row.token)?.archived) !== Boolean(row.archived))) {
+      throw httpError(409, '索引后端切换前文档回读核验失败')
+    }
+    return rows
+  }
+
+  async function setMigrationPhase(meta, phase, extraFields = {}) {
+    const fields = { 'Migration State': [phase], ...extraFields }
+    if (phase === 'verified') fields['Migration Verified At'] = now()
+    if (phase === 'complete') fields['Migration Completed At'] = now()
+    await bitableIndex.updateRow({
+      appToken: store.migration.appToken,
+      tableId: store.migration.metaTableId,
+      recordId: meta.recordId,
+      fields,
+    })
+    store.migration = { ...store.migration, state: phase }
+    saveStore()
+    flushStore()
+  }
+
+  async function importAndVerifyMigrationRows({ appToken, rowsTableId, sourceRows }) {
+    const initial = await bitableIndex.listRows({ appToken, tableId: rowsTableId })
+    let groups = reconcileRows(initial.rows)
+    const byKey = new Map(groups.map((group) => [group.indexKey, group]))
+    const sourceKeys = new Set(sourceRows.map((row) => row.token))
+    const extra = groups.find((group) => !sourceKeys.has(group.indexKey))
+    if (extra) throw httpError(409, `目标 Base 含来源快照之外的索引键：${extra.indexKey}`)
+    const creates = []
+
+    for (const sourceRow of sourceRows) {
+      const group = byKey.get(sourceRow.token)
+      if (!group) {
+        creates.push(sourceRow)
+        continue
+      }
+      const physical = initial.rows.filter((row) => row.indexKey === sourceRow.token)
+      if (physical.some((row) => row.archived !== Boolean(sourceRow.archived))) {
+        throw httpError(409, `索引键 ${sourceRow.token} 的移出状态存在冲突`)
+      }
+      const desired = toBitableFields(sourceRow)
+      const current = toBitableFields(group.row)
+      const changed = {}
+      for (const [field, value] of Object.entries(desired)) {
+        if (field === '已移出' || field === '状态更新时间' || field === '状态操作 ID') continue
+        if (isEmptyIndexValue(value) && !isEmptyIndexValue(current[field])) continue
+        if (!sameIndexValue(value, current[field])) changed[field] = value
+      }
+      if (Object.keys(changed).length) {
+        await bitableIndex.updateRow({
+          appToken, tableId: rowsTableId, recordId: group.canonicalRecordId, fields: changed,
+        })
+      }
+      for (const recordId of group.recordIds) {
+        const physicalRow = initial.rows.find((row) => row.recordId === recordId)
+        const canonical = recordId === group.canonicalRecordId
+        if (physicalRow && physicalRow.canonical !== canonical) {
+          await bitableIndex.updateRow({
+            appToken,
+            tableId: rowsTableId,
+            recordId,
+            fields: { '规范记录': canonical },
+          })
+        }
+      }
+    }
+    if (creates.length) await bitableIndex.createRows({ appToken, tableId: rowsTableId, rows: creates })
+
+    const verified = await bitableIndex.listRows({ appToken, tableId: rowsTableId })
+    groups = reconcileRows(verified.rows)
+    if (groups.length !== sourceRows.length) throw httpError(409, 'Base 逻辑记录数量与迁移预览不一致')
+    const verifiedByKey = new Map(groups.map((group) => [group.indexKey, group]))
+    for (const source of sourceRows) {
+      const actual = verifiedByKey.get(source.token)?.row
+      const actualPhysical = verified.rows.filter((row) => row.indexKey === source.token)
+      if (!actual || actual.archived !== Boolean(source.archived)
+        || actualPhysical.some((row) => row.archived !== Boolean(source.archived))) {
+        throw httpError(409, `索引键 ${source.token} 的 Base 状态核验失败`)
+      }
+      const expected = toBitableFields(source)
+      const received = toBitableFields(actual)
+      for (const field of ['索引键', '来源', '来源 ID', '标题', '创建时间', '时长毫秒',
+        '妙记链接', '来源链接', '纪要文档 token', '纪要文档链接']) {
+        if (!isEmptyIndexValue(expected[field]) && !sameIndexValue(expected[field], received[field])) {
+          throw httpError(409, `索引键 ${source.token} 的字段「${field}」与迁移预览不一致`)
+        }
+      }
+    }
+    return { rows: verified.rows, groups }
+  }
+
+  async function retireLegacyIndexDocument({ documentToken, sourceRows, appToken, rowsTableId }) {
+    let document = await fetchIndexDoc(documentToken)
+    if (!document) throw httpError(503, '无法读取旧索引文档，尚未切换')
+    if (isOurIndexDoc(document)) {
+      if (!Number.isSafeInteger(document.revisionId) || document.revisionId <= 0) {
+        throw httpError(409, '旧索引缺少可核对的 revision，尚未切换')
+      }
+      const title = `${settings.indexTitle}（历史副本）`
+      const content = indexMarkdown(sourceRows, {
+        title,
+        banner: '本文件已迁移到「收藏出土索引」多维表格。此文档仅作回滚前快照，不再作为活动索引。',
+        marker: false,
+      })
+      try {
+        await overwriteDoc(documentToken, content, document.revisionId, { asUser: true })
+      } catch (error) {
+        document = await fetchIndexDoc(documentToken).catch(() => null)
+        if (!document || isOurIndexDoc(document)) throw error
+      }
+    } else if (!isRetiredIndexDoc(document)) {
+      throw httpError(409, '旧索引标记或文档标题发生第三方变更，尚未切换')
+    }
+
+    document = await fetchIndexDoc(documentToken)
+    const expectedTokens = sourceRows.map((row) => row.token).sort()
+    if (!document || isOurIndexDoc(document) || !isRetiredIndexDoc(document)
+      || JSON.stringify(document.rows.map((row) => row.token).sort()) !== JSON.stringify(expectedTokens)) {
+      throw httpError(409, '旧文档历史快照核验失败，尚未切换')
+    }
+
+    const listing = await runCli(['drive', 'files', 'list', '--page-size', '200', '--format', 'json'], 40000)
+    if (!listing.ok) throw httpError(503, '无法核对旧文档标题，尚未切换')
+    const files = listing.data?.data?.files ?? []
+    const file = files.find((item) => item.token === documentToken)
+    const retiredTitle = `${settings.indexTitle}（历史副本）`
+    if (!file) throw httpError(409, '旧索引未出现在云空间清单中，尚未切换')
+    if (file.name !== retiredTitle) {
+      const renamed = await runCli([
+        'drive', 'files', 'patch',
+        '--file-token', documentToken,
+        '--type', 'docx',
+        '--data', JSON.stringify({ new_title: retiredTitle }),
+        '--format', 'json',
+      ], 30000)
+      if (!renamed.ok) {
+        const confirmation = await runCli(['drive', 'files', 'list', '--page-size', '200', '--format', 'json'], 40000)
+        const current = confirmation.data?.data?.files?.find((item) => item.token === documentToken)
+        if (!confirmation.ok || current?.name !== retiredTitle) {
+          throw httpError(503, renamed.error?.message ?? '旧索引改名未确认，迁移可重试')
+        }
+      }
+    }
+    return { documentToken, appToken, rowsTableId }
+  }
+
+  async function migrateIndexToBitable({ confirmed, activeBackends = ['document', 'bitable'] } = {}) {
+    if (confirmed !== true) throw httpError(400, '必须先预览并明确确认迁移')
+    if (disposed || !lockHeld || !acquireLock()) throw httpError(409, '请在指定的同步 DSH 实例中迁移索引')
+    if (!Array.isArray(activeBackends)) throw httpError(400, '索引来源必须为多选列表')
+    const selectedBackends = [...new Set(activeBackends.map(String))].sort()
+    if (!selectedBackends.length || selectedBackends.some((backend) => !INDEX_BACKENDS.includes(backend))) {
+      throw httpError(400, '至少选择一个有效索引来源：飞书文档或多维表格')
+    }
+    if (store.migrationRunning) throw httpError(409, '索引迁移正在运行')
+    store.migrationRunning = true
+    try {
+      if (store.migration?.appToken && store.migration?.metaTableId && store.migration?.metaRecordId
+        && ['cutover', 'complete', 'retiring_legacy'].includes(store.migration.state)) {
+        const metaRows = await bitableIndex.findMetadataRecords({
+          appToken: store.migration.appToken,
+          tableId: store.migration.metaTableId,
+          metaKey: BITABLE_META_KEY,
+        })
+        if (metaRows.length !== 1) throw httpError(409, '多维表格项目元数据不唯一，不能修改索引来源')
+        const meta = metaRows[0]
+        const resumingRetirement = metadataCell(meta.fields, 'Migration State') === 'retiring_legacy'
+        if (selectedBackends.includes('document') && store.migration.activeBackends?.includes('bitable')) {
+          const currentDocument = await fetchIndexDoc(store.migration.legacyDocumentToken)
+          if (!currentDocument || !isOurIndexDoc(currentDocument) || isRetiredIndexDoc(currentDocument)) {
+            store.migration = {
+              ...store.migration,
+              activeBackends: String(metadataCell(meta.fields, 'Active Backends') || 'bitable').split(',').filter(Boolean),
+              configVersion: String(metadataCell(meta.fields, 'Backend Config Version') || '1'),
+            }
+            await createFreshDocumentIndexFromBitable(meta)
+          }
+        }
+        await assertSelectedBackendsAvailable(selectedBackends, meta)
+        let latestRows
+        if (resumingRetirement && !selectedBackends.includes('document')) {
+          const latest = await bitableIndex.listRows({
+            appToken: store.migration.appToken,
+            tableId: store.migration.rowsTableId,
+          })
+          latestRows = reconcileRows(latest.rows).map((group) => group.row)
+        } else {
+          latestRows = await reconcileBackendsBeforeSelection(meta)
+        }
+        const configVersion = String(Number(metadataCell(meta.fields, 'Backend Config Version') || 0) + 1)
+        if (!selectedBackends.includes('document') && store.migration.activeBackends?.includes('document')) {
+          if (!resumingRetirement) await setMigrationPhase(meta, 'retiring_legacy')
+          await retireLegacyIndexDocument({
+            documentToken: store.migration.legacyDocumentToken,
+            sourceRows: latestRows,
+            appToken: store.migration.appToken,
+            rowsTableId: store.migration.rowsTableId,
+          })
+        }
+        await setMigrationPhase(meta, 'complete', {
+          'Active Backends': selectedBackends.join(','),
+          'Backend Config Version': configVersion,
+        })
+        store.migration = { ...store.migration, activeBackends: selectedBackends, configVersion, state: 'complete' }
+        if (selectedBackends.includes('bitable')) {
+          store.index = { backend: selectedBackends.includes('document') ? undefined : 'bitable',
+            token: selectedBackends.includes('document') ? store.index?.token : store.migration.appToken,
+            url: store.index?.url, ...store.migration }
+        } else {
+          store.index = { token: store.migration.legacyDocumentToken, url: store.index?.url }
+        }
+        saveStore()
+        flushStore()
+        if (selectedBackends.includes('document') && selectedBackends.includes('bitable')) {
+          await doRebuildDocumentIndex({
+            additionalRows: Object.values(store.shared.rows ?? {}),
+            backendDispatch: true,
+            allowBackendConfigChange: true,
+          })
+        } else if (selectedBackends.includes('document')) {
+          await doRebuildDocumentIndex({
+            additionalRows: Object.values(store.shared.rows ?? {}),
+            backendDispatch: true,
+            allowBackendConfigChange: true,
+          })
+        }
+        return { state: 'complete', preview: store.migration.preview ?? null, activeBackends: selectedBackends }
+      }
+      const candidates = await bitableIndex.discoverBase({ title: BITABLE_TITLE })
+      if (candidates.length > 1) throw httpError(409, '找到多个同名 Base，请先人工核对，不会自动选择')
+
+      let resources
+      let meta
+      let source
+      if (candidates.length === 1) {
+        resources = await inspectMigrationBase(candidates[0].baseToken)
+        const existingMeta = await bitableIndex.findMetadataRecords({
+          appToken: resources.appToken,
+          tableId: resources.metaTableId,
+          metaKey: BITABLE_META_KEY,
+        })
+        if (existingMeta.length === 0 && store.migration?.appToken === resources.appToken
+          && store.migration?.metaTableId === resources.metaTableId) {
+          const legacyToken = store.migration.legacyDocumentToken
+          source = await previewIndexMigration()
+          if (source.sourceDocumentToken !== legacyToken) throw httpError(409, '本地迁移恢复身份与当前旧索引不匹配')
+          meta = {
+            recordId: await bitableIndex.createMetadataRecord({
+              appToken: resources.appToken,
+              tableId: resources.metaTableId,
+              fields: {
+                'Meta Key': BITABLE_META_KEY,
+                'Project Marker': BITABLE_PROJECT_MARKER,
+                'Schema Version': BITABLE_SCHEMA_VERSION,
+                'Migration State': ['created'],
+                'Legacy Document Token': legacyToken,
+                'Migration Started At': now(),
+              },
+            }),
+            fields: {
+              'Meta Key': BITABLE_META_KEY,
+              'Project Marker': BITABLE_PROJECT_MARKER,
+              'Schema Version': BITABLE_SCHEMA_VERSION,
+              'Migration State': ['created'],
+              'Legacy Document Token': legacyToken,
+            },
+          }
+        } else {
+          if (existingMeta.length !== 1) throw httpError(409, 'Base 已存在但缺少唯一元数据记录，不会创建第二份')
+          meta = await requireMigrationMetadata({
+            appToken: resources.appToken,
+            metaTableId: resources.metaTableId,
+            legacyDocumentToken: store.index?.token || store.migration?.legacyDocumentToken,
+          })
+          const phase = String(metadataCell(meta.fields, 'Migration State'))
+          if (phase === 'cutover' || phase === 'complete') {
+            store.index = { backend: 'bitable', token: resources.appToken, ...resources }
+            store.migration = { ...store.migration, ...resources, state: phase }
+            saveStore()
+            await runBitableRefresh({ adopted: 0, added: 0, fetched: 0 })
+            return { state: phase, preview: store.migration.preview ?? null }
+          }
+          if (store.migration?.appToken !== resources.appToken
+            || store.migration?.legacyDocumentToken !== metadataCell(meta.fields, 'Legacy Document Token')) {
+            throw httpError(409, `另一台 DSH 实例正在执行「${phase}」阶段；请在原实例恢复迁移`)
+          }
+          if (phase === 'retiring_legacy') {
+            const baseRows = await bitableIndex.listRows({ appToken: resources.appToken, tableId: resources.rowsTableId })
+            const groups = reconcileRows(baseRows.rows)
+            source = {
+              sourceDocumentToken: metadataCell(meta.fields, 'Legacy Document Token'),
+              rows: groups.map((group) => group.row),
+              preview: store.migration?.preview ?? { total: groups.length },
+            }
+          } else {
+            source = await previewIndexMigration()
+          }
+        }
+      } else {
+        source = await previewIndexMigration()
+        if (selectedBackends.length === 1 && selectedBackends[0] === 'document') {
+          store.migration = {
+            state: 'legacy',
+            activeBackends: selectedBackends,
+            preview: source.preview,
+            legacyDocumentToken: source.sourceDocumentToken,
+          }
+          saveStore()
+          flushStore()
+          return { state: 'legacy', preview: source.preview, activeBackends: selectedBackends }
+        }
+        resources = await bitableIndex.createMigrationBase({
+          title: BITABLE_TITLE,
+          onBaseCreated(appToken) {
+            store.migration = { appToken, legacyDocumentToken: source.sourceDocumentToken, state: 'created' }
+            saveStore()
+            flushStore()
+          },
+        })
+        store.migration = {
+          ...resources,
+          appToken: resources.appToken,
+          legacyDocumentToken: source.sourceDocumentToken,
+          preview: source.preview,
+          state: 'created',
+        }
+        saveStore()
+        flushStore()
+        meta = {
+          recordId: await bitableIndex.createMetadataRecord({
+            appToken: resources.appToken,
+            tableId: resources.metaTableId,
+            fields: {
+              'Meta Key': BITABLE_META_KEY,
+              'Project Marker': BITABLE_PROJECT_MARKER,
+              'Schema Version': BITABLE_SCHEMA_VERSION,
+              'Migration State': ['created'],
+              'Legacy Document Token': source.sourceDocumentToken,
+              'Migration Started At': now(),
+                'Active Backends': selectedBackends.join(','),
+                'Backend Config Version': '1',
+            },
+          }),
+          fields: {
+            'Meta Key': BITABLE_META_KEY,
+            'Project Marker': BITABLE_PROJECT_MARKER,
+            'Schema Version': BITABLE_SCHEMA_VERSION,
+            'Migration State': ['created'],
+            'Legacy Document Token': source.sourceDocumentToken,
+              'Active Backends': selectedBackends.join(','),
+              'Backend Config Version': '1',
+          },
+        }
+      }
+
+      if (!source) source = await previewIndexMigration()
+      if (!source.sourceDocumentToken || source.sourceDocumentToken !== metadataCell(meta.fields, 'Legacy Document Token')
+        && metadataCell(meta.fields, 'Legacy Document Token')) {
+        throw httpError(409, '迁移元数据绑定的旧文档与当前来源不匹配')
+      }
+      store.migration = {
+        ...store.migration,
+        ...resources,
+        appToken: resources.appToken,
+        metaRecordId: meta.recordId,
+        legacyDocumentToken: source.sourceDocumentToken,
+        preview: source.preview,
+        state: metadataCell(meta.fields, 'Migration State') || 'created',
+        activeBackends: selectedBackends,
+        configVersion: String(metadataCell(meta.fields, 'Backend Config Version') || '1'),
+      }
+      saveStore()
+      const existingPhase = String(metadataCell(meta.fields, 'Migration State') || 'created')
+      if (existingPhase === 'created' || existingPhase === 'importing') {
+        await setMigrationPhase(meta, 'importing')
+      }
+      const verified = await importAndVerifyMigrationRows({
+        appToken: resources.appToken,
+        rowsTableId: resources.rowsTableId,
+        sourceRows: source.rows,
+      })
+      if (existingPhase === 'created' || existingPhase === 'importing') {
+        await setMigrationPhase(meta, 'verified')
+      }
+      if (!selectedBackends.includes('document')) {
+        await setMigrationPhase(meta, 'retiring_legacy')
+        await retireLegacyIndexDocument({
+          documentToken: source.sourceDocumentToken,
+          sourceRows: source.rows,
+          appToken: resources.appToken,
+          rowsTableId: resources.rowsTableId,
+        })
+      }
+      await setMigrationPhase(meta, 'cutover', {
+        'Active Backends': selectedBackends.join(','),
+        'Backend Config Version': store.migration.configVersion,
+      })
+      store.index = selectedBackends.includes('document')
+        ? { token: source.sourceDocumentToken, url: store.index?.url, createTime: knownCreateTime(store.index) }
+        : { backend: 'bitable', token: resources.appToken, ...resources }
+      store.shared.duplicates = verified.groups.filter((group) => group.recordIds.length > 1).map((group) => group.indexKey)
+      store.migration = { ...store.migration, activeBackends: selectedBackends, state: 'cutover' }
+      saveStore()
+      flushStore()
+      if (selectedBackends.includes('bitable')) await runBitableRefresh({ adopted: 0, added: 0, fetched: 0 })
+      if (selectedBackends.includes('document')) {
+        await doRebuildDocumentIndex({
+          additionalRows: source.rows,
+          backendDispatch: true,
+          allowBackendConfigChange: true,
+        })
+      }
+      broadcastRev('index-migration')
+      return {
+        state: 'cutover',
+        preview: source.preview,
+        appToken: resources.appToken,
+        bitableUrl: `https://my.feishu.cn/base/${encodeURIComponent(resources.appToken)}`,
+        activeBackends: selectedBackends,
+      }
+    } finally {
+      store.migrationRunning = false
+    }
+  }
+
+  async function completeIndexMigration({ confirmed } = {}) {
+    if (confirmed !== true) throw httpError(400, '请先核验其他设备、移出和恢复行为')
+    if (disposed || !lockHeld || !acquireLock()) throw httpError(409, '请在指定的同步 DSH 实例中确认迁移')
+    if (!store.migration?.activeBackends?.includes('bitable') || !store.migration?.appToken || !store.migration?.metaTableId) {
+      throw httpError(409, '当前没有待确认完成的多维表格迁移')
+    }
+    const matches = await bitableIndex.findMetadataRecords({
+      appToken: store.migration.appToken,
+      tableId: store.migration.metaTableId,
+      metaKey: BITABLE_META_KEY,
+    })
+    if (matches.length !== 1) throw httpError(409, '迁移元数据记录不唯一，不能确认完成')
+    const phase = String(metadataCell(matches[0].fields, 'Migration State'))
+    const bitableUrl = `https://my.feishu.cn/base/${encodeURIComponent(store.migration.appToken)}`
+    if (phase === 'complete') return { state: phase, bitableUrl }
+    if (phase !== 'cutover') throw httpError(409, `迁移当前处于「${phase}」阶段，不能确认完成`)
+    await setMigrationPhase(matches[0], 'complete')
+    broadcastRev('index-migration-complete')
+    return { state: 'complete', bitableUrl }
+  }
+
+  function rollbackSnapshotMatches(document, rows) {
+    if (!document || document.rows.length !== rows.length) return false
+    const actual = new Map(document.rows.map((row) => [row.token, row]))
+    for (const expected of rows) {
+      const row = actual.get(expected.token)
+      if (!row || Boolean(row.archived) !== Boolean(expected.archived)
+        || row.title !== expected.title
+        || (expected.minutesUrl && row.minutesUrl !== expected.minutesUrl)
+        || (expected.sourceUrl && row.sourceUrl !== expected.sourceUrl)
+        || (expected.docUrl && row.docUrl !== expected.docUrl)) return false
+    }
+    return true
+  }
+
+  async function renameDocumentToken(documentToken, title) {
+    const listing = await runCli(['drive', 'files', 'list', '--page-size', '200', '--format', 'json'], 40000)
+    if (!listing.ok) throw httpError(503, '无法核对回滚文档，回滚未完成')
+    const files = listing.data?.data?.files ?? []
+    const current = files.find((file) => file.token === documentToken)
+    if (!current) throw httpError(409, '回滚文档未出现在云空间清单中')
+    if (current.name === title) return
+    if (files.some((file) => file.token !== documentToken && file.name === title)) {
+      throw httpError(409, '已有同名活动索引文档，拒绝覆盖')
+    }
+    const result = await runCli([
+      'drive', 'files', 'patch',
+      '--file-token', documentToken,
+      '--type', 'docx',
+      '--data', JSON.stringify({ new_title: title }),
+      '--format', 'json',
+    ], 30000)
+    if (!result.ok) {
+      const verify = await runCli(['drive', 'files', 'list', '--page-size', '200', '--format', 'json'], 40000)
+      const renamed = verify.data?.data?.files?.find((file) => file.token === documentToken)
+      if (!verify.ok || renamed?.name !== title) {
+        throw httpError(503, result.error?.message ?? '回滚文档改名未确认')
+      }
+    }
+  }
+
+  async function rollbackIndexMigration({ confirmed } = {}) {
+    if (confirmed !== true) throw httpError(400, '必须先核验回滚影响并明确确认')
+    if (disposed || !lockHeld || !acquireLock()) throw httpError(409, '请在指定的同步 DSH 实例中回滚索引')
+    if (!store.migration?.activeBackends?.includes('bitable')) throw httpError(409, '当前活动索引不包含多维表格')
+    const { appToken, rowsTableId, metaTableId } = store.index
+    const matches = await bitableIndex.findMetadataRecords({ appToken, tableId: metaTableId, metaKey: BITABLE_META_KEY })
+    if (matches.length !== 1) throw httpError(409, '多维表格项目元数据不唯一，不能回滚')
+    const meta = matches[0]
+    const phase = String(metadataCell(meta.fields, 'Migration State'))
+    const currentMarker = metadataCell(meta.fields, 'Project Marker')
+    const isResume = currentMarker === `${BITABLE_PROJECT_MARKER}:rolled-back`
+    if (!isResume && (currentMarker !== BITABLE_PROJECT_MARKER || !['cutover', 'complete'].includes(phase))) {
+      throw httpError(409, `多维表格当前处于「${phase}」阶段，不能回滚`)
+    }
+
+    const baseRows = await bitableIndex.listRows({ appToken, tableId: rowsTableId })
+    const groups = reconcileRows(baseRows.rows)
+    const rows = groups.map((group) => group.row)
+    const hiddenTitle = `${settings.indexTitle}（回滚快照）`
+    let documentToken = isResume
+      ? String(metadataCell(meta.fields, 'Legacy Document Token'))
+      : String(store.migration?.rollbackDocumentToken ?? '')
+    let document = documentToken ? await fetchIndexDoc(documentToken) : null
+
+    if (!documentToken) {
+      const existing = await runCli(['drive', 'files', 'list', '--page-size', '200', '--format', 'json'], 40000)
+      if (!existing.ok) throw httpError(503, '无法检查已有回滚快照')
+      const candidates = (existing.data?.data?.files ?? []).filter((file) => file.name === hiddenTitle)
+      if (candidates.length > 1) throw httpError(409, '发现多个同名回滚快照，请先人工核对')
+      if (candidates.length === 1) {
+        documentToken = candidates[0].token
+        document = await fetchIndexDoc(documentToken)
+      } else {
+        const created = await createDoc(hiddenTitle, indexMarkdown(rows, {
+          title: hiddenTitle,
+          banner: '回滚前从多维表格导出的完整逻辑快照。',
+          marker: false,
+        }), { asUser: true })
+        documentToken = String(created.token ?? '')
+        if (!documentToken) throw httpError(503, '回滚快照创建结果未确认')
+        store.migration = { ...store.migration, rollbackDocumentToken: documentToken }
+        saveStore()
+        flushStore()
+        document = await fetchIndexDoc(documentToken)
+      }
+    }
+    if (!document || !rollbackSnapshotMatches(document, rows)) {
+      throw httpError(409, '回滚快照与多维表格最新数据不一致')
+    }
+
+    if (!isResume) {
+      try {
+        await bitableIndex.updateRow({
+          appToken,
+          tableId: metaTableId,
+          recordId: meta.recordId,
+          fields: {
+            'Project Marker': `${BITABLE_PROJECT_MARKER}:rolled-back`,
+            'Legacy Document Token': documentToken,
+          },
+        })
+      } catch (error) {
+        const confirmation = await bitableIndex.findMetadataRecords({
+          appToken, tableId: metaTableId, metaKey: BITABLE_META_KEY,
+        })
+        if (confirmation.length !== 1
+          || metadataCell(confirmation[0].fields, 'Project Marker') !== `${BITABLE_PROJECT_MARKER}:rolled-back`
+          || metadataCell(confirmation[0].fields, 'Legacy Document Token') !== documentToken) throw error
+      }
+    }
+
+    await renameDocumentToken(documentToken, settings.indexTitle)
+    document = await fetchIndexDoc(documentToken)
+    if (!document || !rollbackSnapshotMatches(document, rows)) {
+      throw httpError(409, '活动文档还未能安全发布回滚索引')
+    }
+    if (!isOurIndexDoc(document)) {
+      try {
+        await overwriteDoc(documentToken, indexMarkdown(rows), document.revisionId, { asUser: true })
+      } catch (error) {
+        document = await fetchIndexDoc(documentToken).catch(() => null)
+        if (!isOurIndexDoc(document) || !rollbackSnapshotMatches(document, rows)) throw error
+      }
+    }
+    document = await fetchIndexDoc(documentToken)
+    if (!isOurIndexDoc(document) || !rollbackSnapshotMatches(document, rows)) {
+      throw httpError(409, '回滚后的活动索引核验失败')
+    }
+
+    const listing = await findIndexDocs()
+    if (!listing.ok || !listing.docs.some((doc) => doc.token === documentToken)) {
+      throw httpError(409, '回滚索引尚未通过活动索引发现核验')
+    }
+    store.index = indexDoc(documentToken, listing.docs.find((doc) => doc.token === documentToken).url, now(), settings.indexTitle)
+    store.migration = { ...store.migration, state: 'rolled_back', rollbackDocumentToken: documentToken }
+    setSharedIndexRows(Object.fromEntries(groups.map((group) => [group.indexKey, group.row])), { fetchedAt: now() })
+    saveStore()
+    flushStore()
+    broadcastRev('index-rollback')
+    return { state: 'rolled_back', documentToken, total: rows.length }
   }
 
   async function syncVideoIndex() {
@@ -2982,6 +4193,46 @@ export function apply(ctx, config = {}) {
             return sendJson(res, 405, { ok: false, error: '请求方式不支持' })
           }
           return sendJson(res, 200, { ok: true, pollIntervalSec: syncIntervalSec() })
+        }
+        if (req.method === 'POST' && path === '/unearthed-favorites/index/migration/preview') {
+          const result = await queueIndexTask(previewIndexMigration)
+          return sendJson(res, 200, { ok: true, preview: result.preview })
+        }
+        if (req.method === 'POST' && path === '/unearthed-favorites/index/migration/complete') {
+          const result = await queueIndexTask(async () => completeIndexMigration(await readBody(req)))
+          return sendJson(res, 200, { ok: true, ...result })
+        }
+        if (req.method === 'POST' && path === '/unearthed-favorites/index/migration/rollback') {
+          const result = await queueIndexTask(async () => rollbackIndexMigration(await readBody(req)))
+          return sendJson(res, 200, { ok: true, ...result })
+        }
+        if (path === '/unearthed-favorites/index/migration') {
+          if (req.method === 'GET') {
+            const committed = ['cutover', 'complete'].includes(store.migration?.state)
+            const activeBackends = committed
+              ? store.migration.activeBackends ?? []
+              : ['document']
+            const documentToken = store.migration?.legacyDocumentToken ?? store.index?.token
+            return sendJson(res, 200, {
+              ok: true,
+              backend: store.index?.backend ?? 'document',
+              state: store.migration?.state ?? (store.index?.backend === 'bitable' ? 'cutover' : 'legacy'),
+              preview: store.migration?.preview ?? null,
+              activeBackends,
+              documentUrl: activeBackends.includes('document')
+                ? store.index?.url || (documentToken ? `https://my.feishu.cn/docx/${encodeURIComponent(documentToken)}` : '')
+                : '',
+              bitableUrl: activeBackends.includes('bitable') && store.migration?.appToken
+                ? `https://my.feishu.cn/base/${encodeURIComponent(store.migration.appToken)}`
+                : '',
+            })
+          }
+          if (req.method === 'POST') {
+            const body = await readBody(req)
+            const result = await queueIndexTask(() => migrateIndexToBitable(body))
+            return sendJson(res, 200, { ok: true, ...result })
+          }
+          return sendJson(res, 405, { ok: false, error: '请求方式不支持' })
         }
         if (req.method === 'GET' && path === '/unearthed-favorites/list') {
           // 列表就是窗口内的全部内容，不再按「显示条数」截断；size 仅作兼容用的上限

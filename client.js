@@ -120,6 +120,26 @@ window.__ModuleLoader__.load({
   border: 1px solid var(--lm-border); border-radius: 10px;
   background: var(--lm-surface); box-shadow: 0 6px 18px rgb(0 0 0 / 15%);
 }
+.lm-index-migration { display: grid; gap: 8px; margin-top: 10px; }
+.lm-index-migration p { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.lm-index-notice { display: grid; gap: 4px; color: var(--lm-ok-ink); }
+.lm-index-notice a { width: fit-content; }
+.lm-index-picker { position: relative; }
+.lm-index-picker-menu {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 30;
+  display: grid; gap: 4px; min-width: 190px; padding: 6px;
+  border: 1px solid var(--lm-border); border-radius: 8px;
+  background: var(--lm-surface); box-shadow: var(--lm-shadow-pop);
+}
+.lm-index-picker-menu a {
+  display: flex; align-items: center; gap: 8px; padding: 7px 9px;
+  border-radius: 5px; text-decoration: none;
+}
+.lm-index-picker-menu a:hover { background: var(--lm-hover); }
+.lm-index-picker-menu [role="status"], .lm-index-picker-menu [role="alert"] { padding: 6px 8px; font-size: 12px; }
+.lm-index-backends { display: flex; flex-wrap: wrap; gap: 12px; margin: 0; padding: 8px; border: 1px solid var(--lm-border); border-radius: 6px; }
+.lm-index-backends legend { padding: 0 4px; font-size: 12px; }
+.lm-index-backends label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
 .lm-model-settings-dialog {
   width: min(400px, calc(100vw - 32px));
   max-height: calc(100dvh - 32px);
@@ -2450,8 +2470,123 @@ window.__ModuleLoader__.load({
 
     function SyncSettings({ seconds, onSaved }) {
       const [saving, setSaving] = useState(false)
+      const [migrationBusy, setMigrationBusy] = useState(false)
       const [error, setError] = useState('')
+      const [migrationNotice, setMigrationNotice] = useState(null)
+      const [migration, setMigration] = useState(null)
+      const [preview, setPreview] = useState(null)
+      const [activeBackends, setActiveBackends] = useState(['document', 'bitable'])
       const menu = useRef(null)
+
+      function isBitableActive(migration) {
+        return migration?.activeBackends?.includes('bitable') && ['cutover', 'complete'].includes(migration.state)
+      }
+
+      async function loadMigration() {
+        try {
+          const result = await api('/index/migration')
+          if (!result.ok) throw new Error(result.error || '读取索引状态失败')
+          setMigration(result)
+          setPreview(result.preview ?? null)
+          setActiveBackends(['cutover', 'complete'].includes(result.state)
+            ? result.activeBackends ?? ['document', 'bitable']
+            : ['document', 'bitable'])
+        } catch (loadError) {
+          setError(loadError.message)
+        }
+      }
+
+      async function previewMigration() {
+        setMigrationBusy(true)
+        setError('')
+        try {
+          const result = await api('/index/migration/preview', { method: 'POST', body: '{}' })
+          if (!result.ok) throw new Error(result.error || '生成迁移预览失败')
+          setPreview(result.preview)
+        } catch (previewError) {
+          setError(previewError.message)
+        } finally {
+          setMigrationBusy(false)
+        }
+      }
+
+      async function startMigration() {
+        if (migrationBusy || activeBackends.length === 0) return
+        if (!migration?.activeBackends?.includes('bitable') && migration?.state !== 'complete' && !preview) return
+        const previewText = preview
+          ? `将处理 ${preview.total} 条逻辑记录（活动 ${preview.active}，已移出 ${preview.archived}）。`
+          : ''
+        const selected = activeBackends.includes('document') && activeBackends.includes('bitable')
+          ? '飞书文档与多维表格将持续双读双写。'
+          : activeBackends.includes('bitable')
+            ? '将仅使用多维表格，文档会保留为历史快照。'
+            : '将仅使用飞书文档，多维表格会保留但不再写入。'
+        if (!window.confirm(`${previewText}${selected}继续吗？`)) return
+        setMigrationBusy(true)
+        setError('')
+        try {
+          const result = await api('/index/migration', {
+            method: 'POST',
+            body: JSON.stringify({ confirmed: true, activeBackends }),
+          })
+          if (!result.ok) throw new Error(result.error || '迁移未完成')
+          setMigration((previous) => ({ ...previous, backend: activeBackends.includes('bitable') && !activeBackends.includes('document') ? 'bitable' : 'document',
+            state: result.state, activeBackends: result.activeBackends ?? activeBackends, preview: result.preview ?? preview,
+            bitableUrl: result.bitableUrl ?? previous?.bitableUrl }))
+          setPreview(result.preview ?? preview)
+          setActiveBackends(result.activeBackends ?? activeBackends)
+          setMigrationNotice({
+            text: result.state === 'complete' ? '索引来源已更新。' : '数据已迁入多维表格并通过校验，请确认完成迁移。',
+            bitableUrl: result.bitableUrl ?? migration?.bitableUrl,
+          })
+        } catch (migrationError) {
+          setError(migrationError.message)
+          void loadMigration()
+        } finally {
+          setMigrationBusy(false)
+        }
+      }
+
+      async function markMigrationComplete() {
+        if (migrationBusy || !window.confirm('请先确认其他 DSH 实例已能读取该索引，并且移出和恢复行为正常。现在将迁移标记为完成。')) return
+        setMigrationBusy(true)
+        setError('')
+        try {
+          const result = await api('/index/migration/complete', {
+            method: 'POST',
+            body: JSON.stringify({ confirmed: true }),
+          })
+          if (!result.ok) throw new Error(result.error || '确认迁移完成失败')
+          setMigration((previous) => ({ ...previous, state: result.state, bitableUrl: result.bitableUrl ?? previous?.bitableUrl }))
+          setMigrationNotice({
+            text: '多维表格迁移已完成。',
+            bitableUrl: result.bitableUrl ?? migration?.bitableUrl,
+          })
+        } catch (completeError) {
+          setError(completeError.message)
+        } finally {
+          setMigrationBusy(false)
+        }
+      }
+
+      async function rollbackMigration() {
+        if (migrationBusy || !window.confirm('将先把多维表格的最新完整状态导出并核验为新文档，再切回文档索引。继续吗？')) return
+        setMigrationBusy(true)
+        setError('')
+        try {
+          const result = await api('/index/migration/rollback', {
+            method: 'POST',
+            body: JSON.stringify({ confirmed: true }),
+          })
+          if (!result.ok) throw new Error(result.error || '回滚未完成')
+          setMigration({ backend: 'document', state: result.state, preview })
+        } catch (rollbackError) {
+          setError(rollbackError.message)
+          void loadMigration()
+        } finally {
+          setMigrationBusy(false)
+        }
+      }
 
       async function save(event) {
         event.preventDefault()
@@ -2470,14 +2605,130 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('details', { name: 'lm-header-settings', className: 'lm-sync-settings', ref: menu },
+      return h('details', {
+        name: 'lm-header-settings',
+        className: 'lm-sync-settings',
+        ref: menu,
+        onToggle: (event) => { if (event.currentTarget.open) void loadMigration() },
+      },
         h('summary', { className: 'lm-btn lm-btn-quiet', title: '飞书同步设置' }, '同步设置'),
         h('form', { className: 'lm-sync-settings-panel lm-schedule-form', onSubmit: save },
           h('label', { className: 'lm-schedule-field' }, '飞书同步间隔',
             h('input', { key: seconds, name: 'seconds', type: 'number', min: 15, max: 86400, required: true, defaultValue: seconds, disabled: saving }),
             '秒'),
           h('button', { type: 'submit', className: 'lm-btn lm-btn-primary', disabled: saving }, '保存'),
+          h('section', { className: 'lm-index-migration' },
+            h('strong', null, '共享索引'),
+            h('p', null, `当前活动索引：${migration?.backend === 'bitable' ? '多维表格' : '飞书文档'}${migration?.state ? ` · ${migration.state}` : ''}`),
+            migrationNotice ? h('div', { className: 'lm-index-notice', role: 'status' },
+              h('span', null, migrationNotice.text),
+              migrationNotice.bitableUrl ? h('a', {
+                href: migrationNotice.bitableUrl,
+                target: '_blank',
+                rel: 'noreferrer',
+              }, '打开多维表格索引') : null) : null,
+            h('fieldset', { className: 'lm-index-backends', disabled: migrationBusy },
+              h('legend', null, '索引来源'),
+              [['document', '飞书文档'], ['bitable', '多维表格']].map(([backend, label]) => h('label', { key: backend },
+                h('input', {
+                  type: 'checkbox',
+                  checked: activeBackends.includes(backend),
+                  onChange: (event) => setActiveBackends((current) => event.target.checked
+                    ? [...new Set([...current, backend])].sort()
+                    : current.filter((value) => value !== backend)),
+                }),
+                label))),
+            !isBitableActive(migration) ? h(React.Fragment, null,
+              h('button', {
+                type: 'button',
+                className: 'lm-btn lm-btn-quiet',
+                disabled: migrationBusy,
+                onClick: previewMigration,
+              }, migrationBusy ? '读取中…' : '预览迁移'),
+              preview ? h('div', { className: 'lm-migration-preview' },
+                h('p', null, `${preview.total} 条逻辑记录 · 活动 ${preview.active} · 已移出 ${preview.archived}`),
+                h('p', null, `重复键 ${preview.duplicateKeys} · 缺少可选链接 ${preview.missingOptionalLinks}`),
+                h('button', {
+                  type: 'button',
+                  className: 'lm-btn lm-btn-primary',
+                  disabled: migrationBusy,
+                  onClick: startMigration,
+                }, migrationBusy ? '迁移中…' : '确认迁移到多维表格')) : null) : null,
+            isBitableActive(migration) ? h('button', {
+              type: 'button',
+              className: 'lm-btn lm-btn-primary',
+              disabled: migrationBusy || activeBackends.length === 0,
+              onClick: startMigration,
+            }, migrationBusy ? '应用中…' : '应用索引来源') : null,
+            migration?.backend === 'bitable' && migration.state === 'cutover'
+              ? h('button', {
+                type: 'button',
+                className: 'lm-btn lm-btn-primary',
+                disabled: migrationBusy,
+                onClick: markMigrationComplete,
+              }, migrationBusy ? '确认中…' : '确认迁移完成')
+              : null,
+            migration?.backend === 'bitable' && ['cutover', 'complete'].includes(migration.state)
+              ? h('button', {
+                type: 'button',
+                className: 'lm-btn lm-btn-quiet',
+                disabled: migrationBusy,
+                onClick: rollbackMigration,
+              }, migrationBusy ? '回滚中…' : '回滚到文档索引')
+              : null),
           error ? h('span', { role: 'alert' }, error) : null))
+    }
+
+    function IndexEntry() {
+      const [choices, setChoices] = useState(null)
+      const [loading, setLoading] = useState(false)
+      const [error, setError] = useState('')
+
+      async function loadChoices() {
+        setLoading(true)
+        setError('')
+        try {
+          const result = await api('/index/migration')
+          if (!result.ok) throw new Error(result.error || '读取索引入口失败')
+          const activeBackends = result.activeBackends ?? ['document']
+          const next = [
+            activeBackends.includes('document') && result.documentUrl
+              ? { id: 'document', label: '飞书文档索引', url: result.documentUrl }
+              : null,
+            activeBackends.includes('bitable') && result.bitableUrl
+              ? { id: 'bitable', label: '多维表格索引', url: result.bitableUrl }
+              : null,
+          ].filter(Boolean)
+          if (!next.length) throw new Error('当前活动索引没有可打开的链接')
+          setChoices(next)
+        } catch (choiceError) {
+          setError(choiceError.message)
+          setChoices([])
+        } finally {
+          setLoading(false)
+        }
+      }
+
+      return h('div', { className: 'lm-index-picker' },
+        h('button', {
+          type: 'button',
+          className: 'lm-btn lm-btn-link',
+          onClick: () => choices !== null ? setChoices(null) : void loadChoices(),
+          title: '选择要打开的活动索引',
+          'aria-label': '选择要打开的活动索引',
+          'aria-expanded': choices !== null,
+        }, h(IconDoc, { size: 14 }), h('span', { className: 'lm-btn-label' }, '索引')),
+        choices !== null ? h('div', { className: 'lm-index-picker-menu', role: 'menu', 'aria-label': '索引来源' },
+          loading ? h('span', { role: 'status' }, '正在读取索引…') : null,
+          error ? h('span', { role: 'alert' }, error) : null,
+          choices.map((choice) => h('a', {
+            key: choice.id,
+            role: 'menuitem',
+            href: choice.url,
+            target: '_blank',
+            rel: 'noreferrer',
+            onClick: () => setChoices(null),
+          }, h(IconExternal, { size: 14 }), choice.label))) : null)
     }
 
     function DouyinSchedule({ schedule, busy, onSave }) {
@@ -3696,14 +3947,7 @@ window.__ModuleLoader__.load({
         askOpen
           ? renderDrops()
           : h('span', { className: 'lm-kbd' }, '⌘K')),
-        state?.index?.url ? h('a', {
-          className: 'lm-btn lm-btn-link',
-          href: state.index.url,
-          target: '_blank',
-          rel: 'noreferrer',
-          title: '妙记与纪要对照表',
-          'aria-label': '打开妙记与纪要对照表',
-        }, h(IconDoc, { size: 14 }), h('span', { className: 'lm-btn-label' }, '索引')) : null,
+        h(IndexEntry),
         h('button', {
           type: 'button',
           className: cx('lm-btn', 'lm-btn-quiet', 'lm-sync', state?.lastError ? 'lm-sync-failed' : null),

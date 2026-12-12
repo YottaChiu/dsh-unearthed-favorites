@@ -12,7 +12,8 @@
 | 文件 | 职责 |
 | --- | --- |
 | [client.js](client.js) | 注册侧栏和面板，显示笔记库、抖音收藏和设置 |
-| [index.js](index.js) | 飞书同步、会议纪要生成、共享索引和面板接口 |
+| [index.js](index.js) | 飞书同步、会议纪要生成、共享索引迁移和面板接口 |
+| [feishu-bitable.js](feishu-bitable.js) | Base/表/记录 CLI 适配、字段映射、分页、批次写入和重复记录收敛 |
 | [douyin.js](douyin.js) | 跟踪待选视频、处理队列、定时检查和恢复状态 |
 | [douyin-host.js](douyin-host.js) | 装配抖音整理流程并注册 DSH 工具 |
 | [douyin-media.js](douyin-media.js) | 获取可用文本、下载视频、验证和合并音视频 |
@@ -45,6 +46,9 @@
 | `POST /sync`、`POST /process`、`POST /transcript` | 立即同步、生成纪要或补拉逐字稿 |
 | `POST /search` | 根据一句话返回相关记录和匹配理由 |
 | `GET /model/settings`、`POST /model/settings` | 查询可用提供方、模型和推理档位，保存纪要生成设置 |
+| `GET /index/migration`、`POST /index/migration/preview` | 查看活动来源，生成只读迁移预览 |
+| `POST /index/migration`、`POST /index/migration/complete` | 应用一个或两个索引来源；迁移后可确认完成 |
+| `POST /index/migration/rollback` | 从 Base 最新状态生成并验证新文档快照后回滚 |
 | `GET /douyin/state`、`POST /douyin/check`、`POST /douyin/process` | 查看收藏状态、检查新收藏或开始整理 |
 
 其他请求、请求体和返回值以服务端实现为准。 [路由实现](index.js)
@@ -54,6 +58,8 @@
 - 本地数据在 `$DSH_HOME/unearthed-favorites/`，未设置 `DSH_HOME` 时位于 `~/.dsh/unearthed-favorites/`。会议记录在 `store.json`，收藏队列在 `douyin.json`，`instance.lock` 协调同一数据目录下的实例。 [会议数据](index.js) · [收藏数据](douyin-host.js)
 - 「发送到对话」会将会议总结和逐字稿写入 `exports/`，详细步骤记录在 `client-trace.log`。待办勾选保存在浏览器本地。 [导出实现](index.js) · [面板实现](client.js)
 - 飞书命令行在 `/tmp/dsh-unearthed-favorites` 运行，文件参数使用工作目录内的相对路径。手动补 MP4 时用 `ffprobe` 验证画面和声音，Edge 双轨还需 `ffmpeg` 合并。 [命令行调用](index.js) · [视频处理](douyin-media.js)
-- 「收藏出土 · 索引」让不同设备读取已生成的纪要。定位时结合云空间根目录清单和搜索，并检查本项目的索引标识。请保留索引名称和标识。 [索引实现](index.js)
+- 共享索引来源在「同步设置」选择：文档、多维表格或两者。双选为持续双读双写；活动来源最少一个。预览不创建 Base；确认后只在持有写锁的 DSH 实例执行。活动来源和配置版本记录在 Base；文档也记录配置版本供跨设备核对。
+- Base 包含「笔记索引」和「索引元数据」。`索引键` 是逻辑唯一键，`record_id` 只定位物理行；写入按键先查询，200 条分批并串行执行。不确定的创建结果先按逻辑键回读，不自动重试创建。多物理行读取时稳定选择规范行；只要任一副本标为已移出，逻辑项就保持移出。普通字段更新不得携带归档状态字段。
+- 首次迁移保留被选择的旧文档。只有用户取消文档选项时，才在确认替代索引完整可用、协调移出状态后将旧文档转为历史快照。切回文档时从 Base 最新数据生成新文档并核验。迁移中断优先在原实例重试；权限、标记、字段、分页、配置或数据不一致时失败关闭，不新建第二份 Base。 [索引实现](index.js) · [Bitable 适配](feishu-bitable.js) · [迁移 Spec](docs/superpowers/specs/2026-12-11-bitable-index-design.md)
 - 抖音任务分别保存文字记录和视频笔记的文档标识，回链写入后才完成。飞书创建结果不明时，提供当前步骤对应的已有文档链接核对，或者确认没有创建后重试。段落与回链在飞书写入后通过文档块定位。 [恢复逻辑](douyin.js) · [文档交付](douyin-host.js)
 - 早期版本的实现和变更保留在更新日志。 [更新日志](CHANGELOG.md)
